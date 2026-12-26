@@ -1032,6 +1032,52 @@ class PlaybackEngine(private val context: Context) {
         return moved
     }
 
+    /**
+     * Mueve la entrada MOSTRADA en [displayFrom] (índice dentro de
+     * [getUpcomingQueue]) a la posición [displayTo] — Drag & Drop desde [Sig].
+     * Con aleatorio activo reordena shuffleOrder sin re-mezclar; en orden
+     * normal mueve en la lista base. La pista actual (targetIndex) nunca se
+     * mueve ni se sustituye: si el origen o el destino son la actual, no hay
+     * cambio. Devuelve true si el orden cambió.
+     */
+    fun moveUpcomingDisplayTo(displayFrom: Int, displayTo: Int): Boolean {
+        if (displayFrom == displayTo) return false
+        var moved = false
+        synchronized(tracks) {
+            val size = tracks.size
+            if (size == 0) return false
+            val items = getUpcomingQueueLocked()
+            if (displayFrom !in items.indices || displayTo !in items.indices) return false
+            val cur = targetIndex
+            // La pista actual no se arrastra ni se usa como destino.
+            if (items[displayFrom].queueIndex == cur) return false
+            if (items[displayTo].queueIndex == cur) return false
+            if (!shuffleEnabled) {
+                moveQueueItemLocked(items[displayFrom].queueIndex, items[displayTo].queueIndex)
+                moved = true
+            } else {
+                // Aleatorio: reordenar shuffleOrder sin re-mezclar (mismo
+                // mapeo que moveUpcomingDisplay: posición mostrada = posición
+                // en shuffleOrder desplazada tras la actual).
+                if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
+                val posCur = shuffleOrder.indexOf(cur)
+                if (posCur >= 0) {
+                    val p1 = (posCur + displayFrom + 1) % size
+                    val p2 = (posCur + displayTo + 1) % size
+                    if (p1 in shuffleOrder.indices && p2 in shuffleOrder.indices &&
+                        shuffleOrder[p1] != cur && shuffleOrder[p2] != cur
+                    ) {
+                        val qi = shuffleOrder.removeAt(p1)
+                        shuffleOrder.add(p2, qi)
+                        moved = true
+                    }
+                }
+            }
+        }
+        if (moved) notifyStateChanged()
+        return moved
+    }
+
     /** Variante interna de [moveQueueItem] ya dentro de synchronized(tracks). */
     private fun moveQueueItemLocked(fromIndex: Int, toIndex: Int) {
         if (fromIndex == toIndex) return

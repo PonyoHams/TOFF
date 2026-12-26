@@ -17,6 +17,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -41,6 +42,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.Spannable
 import android.text.SpannableStringBuilder
@@ -62,6 +64,7 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -75,13 +78,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
+import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputDiagnostics
+import com.amlouwu7.toff.audio.BitPerfectVolumeOverlay
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
+import com.amlouwu7.toff.library.MediaStoreAudioWriter
 import com.amlouwu7.toff.library.Track
 import com.amlouwu7.toff.media.AccentPalette
 import com.amlouwu7.toff.media.CoverArtManager
@@ -196,11 +204,190 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLyricsHeader: TextView
     private lateinit var tvLyricsEmpty: TextView
     private lateinit var tvUpcomingHeader: TextView
-    private lateinit var listUpcoming: ListView
+    private lateinit var listUpcoming: RecyclerView
     private lateinit var tvUpcomingEmpty: TextView
+
+    // --- Descargas TIDAL (sección "Todas las descargas" + playlists) ---
+    private lateinit var downloadsSection: View
+    private lateinit var btnAllDownloads: TextView
+    private lateinit var downloadsPlaylistsScroll: View
+    private lateinit var downloadsPlaylistsRow: LinearLayout
+    private val downloadedPlaylistsCache = ArrayList<LibraryRepository.DownloadedPlaylist>()
+
+    /** Filtro activo por playlist descargada (nombres normalizados) o null. */
+    private var downloadPlaylistFilter: Set<String>? = null
+    private var downloadPlaylistTitle: String = ""
+
+    // --- Modo Bolsillo (overlay estilo TIDAL con letras 3 líneas) ---
+    private lateinit var pocketOverlay: View
+    private lateinit var ivPocketCover: ImageView
+    private lateinit var tvPocketTitle: TextView
+    private lateinit var tvPocketArtist: TextView
+    private lateinit var tvPocketLyricPrev: TextView
+    private lateinit var tvPocketLyricCurr: TextView
+    private lateinit var tvPocketLyricNext: TextView
+    private lateinit var sbPocket: SeekBar
+    private lateinit var tvPocketTimePos: TextView
+    private lateinit var tvPocketTimeDur: TextView
+    private lateinit var btnPocketShuffle: TextView
+    private lateinit var btnPocketPrev: TextView
+    private lateinit var btnPocketPlay: TextView
+    private lateinit var btnPocketNext: TextView
+    private lateinit var btnPocketLoop: TextView
+    private lateinit var btnPocketBp: TextView
+    private var isSeekingPocket = false
+
+    // --- Barra de volumen BP in-app (fallback sin permiso de superposición) ---
+    private var inAppVolBar: View? = null
+    private var inAppVolBarHide: Runnable? = null
 
     private val trackAdapter = TrackAdapter()
     private val upcomingAdapter = UpcomingAdapter()
+
+    /**
+     * Drag & drop + swipe de la cola [Sig]:
+     *  · Drag vertical (long-press o desde el handle ≡) → reordena vía
+     *    [PlaybackEngine.moveUpcomingDisplayTo].
+     *  · Swipe izquierda → removeQueueItem (fondo rojo sutil "Quitar").
+     *  · Swipe derecha → insertNext (fondo currentPalette.primary "Siguiente").
+     * La pista actual (queueIndex == currentIndex) queda bloqueada.
+     */
+    private val upcomingItemTouchHelper by lazy {
+        ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
+            ItemTouchHelper.UP or ItemTouchHelper.DOWN,
+            ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT
+        ) {
+            override fun getMovementFlags(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder
+            ): Int {
+                val pos = viewHolder.bindingAdapterPosition
+                val item = upcomingAdapter.items.getOrNull(pos)
+                val eng = service?.playbackEngine()
+                // La pista actual no se arrastra ni se desliza.
+                if (item != null && eng != null && item.queueIndex == eng.currentIndex) {
+                    return 0
+                }
+                return super.getMovementFlags(recyclerView, viewHolder)
+            }
+
+            override fun onMove(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean {
+                val from = viewHolder.bindingAdapterPosition
+                val to = target.bindingAdapterPosition
+                if (from < 0 || to < 0 || from == to) return false
+                if (upcomingDragFrom < 0) upcomingDragFrom = from
+                upcomingDragTo = to
+                upcomingAdapter.moveItem(from, to)
+                return true
+            }
+
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
+                val pos = viewHolder.bindingAdapterPosition
+                val item = upcomingAdapter.items.getOrNull(pos) ?: return
+                val eng = service?.playbackEngine() ?: return
+                if (item.queueIndex == eng.currentIndex) return
+                when (direction) {
+                    ItemTouchHelper.LEFT -> {
+                        if (eng.removeQueueItem(item.queueIndex)) {
+                            showBatchLine("Quitada de la cola: ${item.track.title}", 2000L)
+                        } else {
+                            showBatchLine("La pista actual no se puede quitar", 2000L)
+                        }
+                    }
+                    ItemTouchHelper.RIGHT -> {
+                        if (eng.insertNext(item.track)) {
+                            showBatchLine(
+                                "Reproducir a continuación: ${item.track.title}", 2000L
+                            )
+                        } else {
+                            showBatchLine("Ya es la pista actual", 2000L)
+                        }
+                    }
+                }
+                updateUpcomingIfVisible()
+            }
+
+            override fun onChildDraw(
+                c: Canvas,
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                dX: Float,
+                dY: Float,
+                actionState: Int,
+                isCurrentlyActive: Boolean
+            ) {
+                if (actionState == ItemTouchHelper.ACTION_STATE_SWIPE) {
+                    val itemView = viewHolder.itemView
+                    val w = itemView.width.toFloat()
+                    if (w > 0f) {
+                        if (dX < 0f) {
+                            // Swipe izquierda → Quitar (rojo sutil).
+                            val areaLeft = itemView.right + dX
+                            swipeBgPaint.color = 0xCC4A1518.toInt()
+                            c.drawRect(
+                                areaLeft, itemView.top.toFloat(),
+                                itemView.right.toFloat(), itemView.bottom.toFloat(),
+                                swipeBgPaint
+                            )
+                            drawSwipeLabel(
+                                c, areaLeft, itemView.right.toFloat(),
+                                itemView.top.toFloat(), itemView.bottom.toFloat(), "Quitar"
+                            )
+                        } else if (dX > 0f) {
+                            // Swipe derecha → Siguiente (acento actual).
+                            val areaRight = itemView.left + dX
+                            swipeBgPaint.color = currentPalette.primary
+                            c.drawRect(
+                                itemView.left.toFloat(), itemView.top.toFloat(),
+                                areaRight, itemView.bottom.toFloat(),
+                                swipeBgPaint
+                            )
+                            drawSwipeLabel(
+                                c, itemView.left.toFloat(), areaRight,
+                                itemView.top.toFloat(), itemView.bottom.toFloat(), "Siguiente"
+                            )
+                        }
+                    }
+                }
+                // super traslada la fila: el fondo queda en el área revelada.
+                super.onChildDraw(c, recyclerView, viewHolder, dX, dY, actionState, isCurrentlyActive)
+            }
+
+            override fun clearView(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder
+            ) {
+                super.clearView(recyclerView, viewHolder)
+                // Drag completado: comprometer el nuevo orden en el motor.
+                val from = upcomingDragFrom
+                val to = upcomingDragTo
+                upcomingDragFrom = -1
+                upcomingDragTo = -1
+                if (from >= 0 && to >= 0 && from != to) {
+                    val eng = service?.playbackEngine()
+                    if (eng != null && !eng.moveUpcomingDisplayTo(from, to)) {
+                        showBatchLine("No se puede mover ahí", 2000L)
+                    }
+                }
+                // Recarga el orden real del motor (confirma o revierte el visual).
+                updateUpcomingIfVisible()
+            }
+        })
+    }
+
+    // Posiciones del drag en curso (-1 = inactivo).
+    private var upcomingDragFrom = -1
+    private var upcomingDragTo = -1
+    private val swipeBgPaint = Paint()
+    private val swipeLabelPaint = Paint().apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.MONOSPACE
+    }
 
     private var contentMode = ContentMode.LIBRARY
     private var searchActive = false
@@ -253,6 +440,13 @@ class MainActivity : AppCompatActivity() {
     )
     /** Enlace TIDAL recibido vía "Compartir → TOFF" (procesado al abrir ≡ → TIDAL). */
     private var sharedTidalLink: String? = null
+    /**
+     * Info de la playlist cuyo tracklist se está mostrando (título, creador,
+     * nº de pistas y portada). Si se rellena, el lote "Descargar todas"
+     * registra la playlist en downloaded_playlists.json con su portada; las
+     * descargas sueltas NO crean entradas de playlist.
+     */
+    private var pendingPlaylistInfo: TidalApiClient.PlaylistInfo? = null
     private var tvTidalSession: TextView? = null
     private var tvTidalProgress: TextView? = null
     private var llTidalResults: LinearLayout? = null
@@ -565,8 +759,34 @@ class MainActivity : AppCompatActivity() {
         listUpcoming = findViewById(R.id.list_upcoming)
         tvUpcomingEmpty = findViewById(R.id.tv_upcoming_empty)
 
+        // --- Descargas TIDAL (sección superior de la biblioteca) ---
+        downloadsSection = findViewById(R.id.downloads_section)
+        btnAllDownloads = findViewById(R.id.btn_all_downloads)
+        downloadsPlaylistsScroll = findViewById(R.id.downloads_playlists_scroll)
+        downloadsPlaylistsRow = findViewById(R.id.downloads_playlists_row)
+
+        // --- Modo Bolsillo (overlay estilo TIDAL) ---
+        pocketOverlay = findViewById(R.id.pocket_overlay)
+        ivPocketCover = findViewById(R.id.iv_pocket_cover)
+        tvPocketTitle = findViewById(R.id.tv_pocket_title)
+        tvPocketArtist = findViewById(R.id.tv_pocket_artist)
+        tvPocketLyricPrev = findViewById(R.id.tv_pocket_lyric_prev)
+        tvPocketLyricCurr = findViewById(R.id.tv_pocket_lyric_curr)
+        tvPocketLyricNext = findViewById(R.id.tv_pocket_lyric_next)
+        sbPocket = findViewById(R.id.sb_pocket)
+        tvPocketTimePos = findViewById(R.id.tv_pocket_time_pos)
+        tvPocketTimeDur = findViewById(R.id.tv_pocket_time_dur)
+        btnPocketShuffle = findViewById(R.id.btn_pocket_shuffle)
+        btnPocketPrev = findViewById(R.id.btn_pocket_prev)
+        btnPocketPlay = findViewById(R.id.btn_pocket_play)
+        btnPocketNext = findViewById(R.id.btn_pocket_next)
+        btnPocketLoop = findViewById(R.id.btn_pocket_loop)
+        btnPocketBp = findViewById(R.id.btn_pocket_bp)
+
         listTracks.adapter = trackAdapter
+        listUpcoming.layoutManager = LinearLayoutManager(this)
         listUpcoming.adapter = upcomingAdapter
+        upcomingItemTouchHelper.attachToRecyclerView(listUpcoming)
         setupDynamicSeekbar()
     }
 
@@ -583,10 +803,22 @@ class MainActivity : AppCompatActivity() {
             service?.playbackEngine()?.adjustHardwareVolume(5)
             refreshStatus()
         }
-        // Tocar el %/dB con [BP] ON → control fino de volumen hardware del DAC.
+        // Tocar el %/dB con [BP] ON → barra de volumen BP (u overlay opcional
+        // si falta el permiso de superposición) + control fino del DAC.
         tvVolume.setOnClickListener {
             val eng = service?.playbackEngine()
-            if (eng != null && eng.bitPerfectEnabled) showFineVolumeDialog()
+            if (eng != null && eng.bitPerfectEnabled) {
+                if (BitPerfectVolumeOverlay.canDrawOverlays(this)) {
+                    showFineVolumeDialog()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Permite «Superposición» para la barra de volumen BP",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    requestOverlayPermission()
+                }
+            }
         }
         btnShuffle.setOnClickListener {
             service?.playbackEngine()?.toggleShuffle()
@@ -599,53 +831,7 @@ class MainActivity : AppCompatActivity() {
         btnLyrics.setOnClickListener { toggleContent(ContentMode.LYRICS) }
         btnUpcoming.setOnClickListener { toggleContent(ContentMode.UPCOMING) }
         btnSearch.setOnClickListener { toggleSearch() }
-        btnBitPerfect.setOnClickListener {
-            val eng = service?.playbackEngine()
-            if (eng != null) {
-                val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager
-                val dev = UsbDirectBackend.findAudioDevice(mgr)
-                if (dev != null && UsbDirectBackend.nativeAvailable &&
-                    !UsbDirectBackend.hasPermission(mgr, dev)
-                ) {
-                    // DAC conectado SIN permiso: NO se hace toggle a OFF; se pide
-                    // el permiso USB y, al concederse, Bit-Perfect se activa (o se
-                    // reabre la sesión en limpio) para pasar a UsbDirectBackend al
-                    // instante conservando la posición.
-                    UsbDirectBackend.requestPermission(this, dev) { granted ->
-                        runOnUiThread {
-                            if (granted) {
-                                if (!eng.bitPerfectEnabled) {
-                                    eng.setBitPerfectEnabled(true)
-                                } else {
-                                    eng.reopenCurrentSession()
-                                }
-                                Toast.makeText(
-                                    this,
-                                    "Permiso USB concedido — Bit-Perfect activo",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } else {
-                                Toast.makeText(this, "Permiso USB denegado", Toast.LENGTH_SHORT).show()
-                            }
-                            refreshStatus()
-                        }
-                    }
-                } else {
-                    // Sin DAC, ya con permiso o sin librería nativa: toggle normal.
-                    val hadTrack = eng.currentTrack != null &&
-                        eng.state != PlaybackEngine.State.STOPPED &&
-                        eng.state != PlaybackEngine.State.IDLE
-                    val enabled = eng.toggleBitPerfect()
-                    val msg = when {
-                        enabled -> "Bit-Perfect: ON"
-                        hadTrack -> "Bit-Perfect: OFF — en pausa (Play para AudioTrack)"
-                        else -> "Bit-Perfect: OFF"
-                    }
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    refreshStatus()
-                }
-            }
-        }
+        btnBitPerfect.setOnClickListener { toggleBitPerfectFromUi() }
         // Long-press en [BP] con [BP] ON → control fino de volumen hardware.
         btnBitPerfect.setOnLongClickListener {
             val eng = service?.playbackEngine()
@@ -758,18 +944,54 @@ class MainActivity : AppCompatActivity() {
             showTrackQueueOptions(tr)
             true
         }
-        listUpcoming.setOnItemClickListener { _, _, position, _ ->
-            val item = upcomingAdapter.items.getOrNull(position) ?: return@setOnItemClickListener
-            service?.playbackEngine()?.playAt(item.queueIndex)
-            setContentMode(ContentMode.LIBRARY)
+        // La cola [Sig] es ahora un RecyclerView: el tap reproduce la pista
+        // (adapter) y el long-press/swipe/drag los gestiona ItemTouchHelper.
+
+        // --- Descargas TIDAL: "Todas las descargas" ---
+        btnAllDownloads.setOnClickListener { showAllDownloadsDialog() }
+
+        // --- Modo Bolsillo: controles y salida por long-press ---
+        btnPocketShuffle.setOnClickListener {
+            service?.playbackEngine()?.toggleShuffle()
+            refreshStatus()
         }
-        // Toque largo en la cola [Sig]: moverla a continuación / quitarla.
-        listUpcoming.setOnItemLongClickListener { _, _, position, _ ->
-            val item = upcomingAdapter.items.getOrNull(position)
-                ?: return@setOnItemLongClickListener false
-            showUpcomingOptions(item)
+        btnPocketPrev.setOnClickListener { service?.playbackEngine()?.previous() }
+        btnPocketPlay.setOnClickListener { service?.playPause() }
+        btnPocketNext.setOnClickListener { service?.playbackEngine()?.next() }
+        btnPocketLoop.setOnClickListener {
+            service?.playbackEngine()?.cycleLoopMode()
+            refreshStatus()
+        }
+        btnPocketBp.setOnClickListener { toggleBitPerfectFromUi() }
+        btnPocketBp.setOnLongClickListener {
+            if (pocketMode) togglePocketMode()
             true
         }
+        ivPocketCover.setOnLongClickListener {
+            if (pocketMode) togglePocketMode()
+            true
+        }
+        sbPocket.max = 1000
+        sbPocket.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val eng = service?.playbackEngine() ?: return
+                val dur = eng.durationMs
+                if (dur > 0) tvPocketTimePos.text = fmtTime(dur * progress / 1000L)
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                isSeekingPocket = true
+            }
+
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                isSeekingPocket = false
+                val eng = service?.playbackEngine() ?: return
+                val dur = eng.durationMs
+                val progress = sb?.progress ?: return
+                if (dur > 0L) eng.seekTo(dur * progress / 1000L)
+            }
+        })
         findViewById<View>(R.id.tv_search_clear).setOnClickListener {
             etSearch.setText("")
         }
@@ -860,6 +1082,11 @@ class MainActivity : AppCompatActivity() {
         disarmSleepTrackEnd()
         coverLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
         batchHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        // Barra de volumen BP in-app y overlay flotante (si hubiera).
+        inAppVolBarHide?.let { mainHandler.removeCallbacks(it) }
+        inAppVolBar = null
+        inAppVolBarHide = null
+        BitPerfectVolumeOverlay.hide()
         super.onDestroy()
     }
 
@@ -876,11 +1103,32 @@ class MainActivity : AppCompatActivity() {
             }
             return true
         }
+        // [BP] ON: las teclas de volumen controlan el hardware del DAC
+        // (sin super: la barra del sistema no debe pisar al DAC) y muestran
+        // la barra flotante OLED con % y dB (auto-oculta a los 2.2 s).
+        val eng = svc?.playbackEngine()
+        if (eng != null && eng.bitPerfectEnabled &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            if (event == null || event.action == KeyEvent.ACTION_DOWN) {
+                eng.adjustHardwareVolume(if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5 else -5)
+                showBpVolumeBar(eng.hardwareVolumePercent)
+                refreshStatus()
+            }
+            return true
+        }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (service != null && isMediaControlKey(keyCode)) {
+            return true
+        }
+        // Consume el UP de las teclas de volumen interceptadas con [BP] ON.
+        val eng = service?.playbackEngine()
+        if (eng != null && eng.bitPerfectEnabled &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -915,7 +1163,8 @@ class MainActivity : AppCompatActivity() {
             "Animación de color",
             "Crossfade",
             "ReplayGain (sólo [BP] OFF)",
-            "Temporizador [Zzz]"
+            "Temporizador [Zzz]",
+            "Barra volumen BP (flotante)"
         )
         showOledDialog(
             oledDialogBuilder()
@@ -934,6 +1183,7 @@ class MainActivity : AppCompatActivity() {
                         9 -> showCrossfadeDialog()
                         10 -> showReplayGainDialog()
                         11 -> showSleepTimerDialog()
+                        12 -> onBpVolumeBarClicked()
                     }
                 }
                 .setNegativeButton("Cerrar", null)
@@ -966,29 +1216,170 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** Toque largo en [Sig]: reproducir a continuación / quitar de la cola. */
-    private fun showUpcomingOptions(item: PlaybackEngine.UpcomingItem) {
-        val options = arrayOf("Reproducir a continuación", "Quitar de la cola")
-        showOledDialog(
-            oledDialogBuilder()
-                .setTitle(item.track.title.ifBlank { "Pista" })
-                .setItems(options) { _, which ->
-                    val eng = service?.playbackEngine() ?: return@setItems
-                    val ok = if (which == 0) {
-                        eng.insertNext(item.track)
+    /**
+     * Toggle [BP] compartido por el botón principal y el del Modo Bolsillo:
+     * si hay DAC USB conectado SIN permiso, pide el permiso y al concederse
+     * activa Bit-Perfect (o reabre la sesión en limpio) conservando la
+     * posición; en otro caso hace el toggle normal del motor.
+     */
+    private fun toggleBitPerfectFromUi() {
+        val eng = service?.playbackEngine() ?: return
+        val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager
+        val dev = UsbDirectBackend.findAudioDevice(mgr)
+        if (dev != null && UsbDirectBackend.nativeAvailable &&
+            !UsbDirectBackend.hasPermission(mgr, dev)
+        ) {
+            UsbDirectBackend.requestPermission(this, dev) { granted ->
+                runOnUiThread {
+                    if (granted) {
+                        if (!eng.bitPerfectEnabled) {
+                            eng.setBitPerfectEnabled(true)
+                        } else {
+                            eng.reopenCurrentSession()
+                        }
+                        Toast.makeText(
+                            this,
+                            "Permiso USB concedido — Bit-Perfect activo",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     } else {
-                        eng.removeQueueItem(item.queueIndex)
+                        Toast.makeText(this, "Permiso USB denegado", Toast.LENGTH_SHORT).show()
                     }
-                    showBatchLine(
-                        if (!ok) "No se puede sobre la pista actual"
-                        else if (which == 0) "Reproducir a continuación: ${item.track.title}"
-                        else "Quitada de la cola: ${item.track.title}",
-                        2500L
-                    )
-                    if (contentMode == ContentMode.UPCOMING) updateUpcomingIfVisible()
+                    refreshStatus()
                 }
-                .setNegativeButton("Cerrar", null)
+            }
+        } else {
+            val hadTrack = eng.currentTrack != null &&
+                eng.state != PlaybackEngine.State.STOPPED &&
+                eng.state != PlaybackEngine.State.IDLE
+            val enabled = eng.toggleBitPerfect()
+            val msg = when {
+                enabled -> "Bit-Perfect: ON"
+                hadTrack -> "Bit-Perfect: OFF — en pausa (Play para AudioTrack)"
+                else -> "Bit-Perfect: OFF"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            refreshStatus()
+        }
+    }
+
+    // ================= Barra de volumen BP (flotante) =================
+
+    /**
+     * Pide el permiso opcional «Superposición» (SYSTEM_ALERT_WINDOW) para la
+     * barra de volumen BP fuera de la app. No se fuerza nunca al inicio.
+     */
+    private fun requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (_: Throwable) {
+            Toast.makeText(
+                this, "No se pudo abrir los ajustes de superposición",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    /**
+     * Menú ≡ → "Barra volumen BP (flotante)": con [BP] ON y permiso de
+     * superposición concedido, muestra la barra vertical lateral (auto-oculta
+     * a los 2.5 s); si falta el permiso, lo pide.
+     */
+    private fun onBpVolumeBarClicked() {
+        val eng = service?.playbackEngine()
+        if (eng == null || !eng.bitPerfectEnabled) {
+            showBatchLine("La barra BP requiere [BP] ON", 2500L)
+            return
+        }
+        if (!BitPerfectVolumeOverlay.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Concede «Superposición» para la barra BP fuera de la app",
+                Toast.LENGTH_LONG
+            ).show()
+            requestOverlayPermission()
+            return
+        }
+        BitPerfectVolumeOverlay.show(
+            context = applicationContext,
+            initialPercent = eng.hardwareVolumePercent,
+            accentColor = currentPalette.primary,
+            durationMs = 2500L
+        ) { pct ->
+            service?.playbackEngine()?.setHardwareVolume(pct)
+        }
+    }
+
+    /**
+     * Barra flotante al pulsar las teclas de volumen con [BP] ON: usa el
+     * overlay SYSTEM_ALERT_WINDOW si hay permiso (auto-oculta a los 2.2 s) y
+     * si no, un fallback in-app equivalente.
+     */
+    private fun showBpVolumeBar(percent: Int) {
+        if (BitPerfectVolumeOverlay.canDrawOverlays(this)) {
+            BitPerfectVolumeOverlay.show(
+                context = applicationContext,
+                initialPercent = percent,
+                accentColor = currentPalette.primary,
+                durationMs = 2200L
+            ) { pct ->
+                service?.playbackEngine()?.setHardwareVolume(pct)
+            }
+        } else {
+            showInAppVolumeBar(percent)
+        }
+    }
+
+    /** Fallback in-app de la barra BP (sin permiso de superposición). */
+    private fun showInAppVolumeBar(percent: Int) {
+        val content = findViewById<ViewGroup>(android.R.id.content) ?: return
+        inAppVolBarHide?.let { mainHandler.removeCallbacks(it) }
+        inAppVolBar?.let { content.removeView(it) }
+        val v = percent.coerceIn(0, 100)
+        val db = if (v >= 100) {
+            "0.0 dB"
+        } else {
+            String.format("%.1f dB", 20.0 * kotlin.math.log10(v.coerceAtLeast(1) / 100.0))
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(12f), dpInt(6f), dpInt(12f), dpInt(6f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpPx(10f)
+                setColor(0xF2000000.toInt())
+                setStroke(dpInt(1f), currentPalette.primary)
+            }
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "Vol: $v% · $db"
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(11f)
+                    setTextColor(currentPalette.primary)
+                }
+            )
+        }
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         )
+        lp.bottomMargin = dpInt(56f)
+        content.addView(bar, lp)
+        inAppVolBar = bar
+        val r = Runnable {
+            content.removeView(bar)
+            if (inAppVolBar === bar) inAppVolBar = null
+        }
+        inAppVolBarHide = r
+        mainHandler.postDelayed(r, 2200L)
     }
 
     /**
@@ -1347,6 +1738,7 @@ class MainActivity : AppCompatActivity() {
         tvLibraryHeader.paint.shader = null
         tvLibraryHeader.setTextColor(palette.primary)
 
+        applyPocketBackground()
         updateButtonStates()
         refreshActiveLyricPalette()
         trackAdapter.notifyDataSetChanged()
@@ -1468,6 +1860,7 @@ class MainActivity : AppCompatActivity() {
             seekSecondaryFill?.setFillColor(accentDimFor(seekBar))
         }
 
+        applyPocketBackground()
         updateButtonStates()
         refreshActiveLyricPalette()
         trackAdapter.notifyDataSetChanged()
@@ -2184,6 +2577,7 @@ class MainActivity : AppCompatActivity() {
         updateFilteredTracks()
         updateScanStatus()
         refreshStatus()
+        updateDownloadsSection()
         tryResumeSaved()
     }
 
@@ -2217,10 +2611,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateFilteredTracks() {
         val q = searchQuery.trim().lowercase()
-        filteredTracks = if (q.isEmpty()) {
-            tracks
+        // Base: playlist descargada activa (si la hay) o biblioteca completa.
+        val pf = downloadPlaylistFilter
+        val base = if (pf != null) {
+            tracks.filter { MediaStoreAudioWriter.normalizeName(it.displayName) in pf }
         } else {
-            tracks.filter { t ->
+            tracks
+        }
+        filteredTracks = if (q.isEmpty()) {
+            base
+        } else {
+            base.filter { t ->
                 t.title.lowercase().contains(q) ||
                     t.artist.lowercase().contains(q) ||
                     t.album.lowercase().contains(q) ||
@@ -2230,13 +2631,166 @@ class MainActivity : AppCompatActivity() {
         trackAdapter.items = filteredTracks
         trackAdapter.notifyDataSetChanged()
         if (::tvLibraryHeader.isInitialized) {
-            tvLibraryHeader.text = if (searchActive || q.isNotEmpty()) "FILTRO" else "BIBLIOTECA"
+            tvLibraryHeader.text = when {
+                pf != null -> "PLAYLIST: ${downloadPlaylistTitle.ifBlank { "descargada" }}"
+                searchActive || q.isNotEmpty() -> "FILTRO"
+                else -> "BIBLIOTECA"
+            }
             tvLibraryCount.text = if (q.isNotEmpty()) {
-                "${filteredTracks.size}/${tracks.size}"
+                "${filteredTracks.size}/${base.size}"
             } else {
-                "${tracks.size}"
+                "${base.size}"
             }
         }
+    }
+
+    // ================= Descargas TIDAL (biblioteca) =================
+
+    /**
+     * Pistas consideradas "descargadas": las de Music/TOFF (destino de
+     * MediaStoreAudioWriter, incluidas las sueltas de TIDAL) más las de
+     * playlists registradas en downloaded_playlists.json.
+     */
+    private fun downloadedTracks(): List<Track> {
+        val playlistNames = downloadedPlaylistsCache
+            .flatMap { it.fileNames }
+            .map { MediaStoreAudioWriter.normalizeName(it) }
+            .toSet()
+        return tracks.filter { t ->
+            t.filePath.replace('\\', '/').contains("/Music/TOFF/", ignoreCase = true) ||
+                MediaStoreAudioWriter.normalizeName(t.displayName) in playlistNames
+        }
+    }
+
+    /**
+     * Sección superior de descargas: acceso "Todas las descargas" +
+     * cuadrícula horizontal de playlists descargadas (portada TIDAL, nombre
+     * y nº de canciones). Se refresca tras cada escaneo/descarga.
+     */
+    private fun updateDownloadsSection() {
+        if (!::downloadsSection.isInitialized) return
+        Thread {
+            val playlists = try {
+                LibraryRepository(this).loadDownloadedPlaylists()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                downloadedPlaylistsCache.clear()
+                downloadedPlaylistsCache.addAll(playlists)
+                val hasAny = downloadedTracks().isNotEmpty() || playlists.isNotEmpty()
+                downloadsSection.visibility = if (hasAny) View.VISIBLE else View.GONE
+                downloadsPlaylistsScroll.visibility =
+                    if (playlists.isNotEmpty()) View.VISIBLE else View.GONE
+                downloadsPlaylistsRow.removeAllViews()
+                for (pl in playlists) {
+                    downloadsPlaylistsRow.addView(buildDownloadedPlaylistCard(pl))
+                }
+            }
+        }.start()
+    }
+
+    /** Tarjeta de playlist descargada: portada TIDAL + nombre + cantidad. */
+    private fun buildDownloadedPlaylistCard(pl: LibraryRepository.DownloadedPlaylist): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dpInt(6f), dpInt(4f), dpInt(6f), dpInt(6f))
+            isClickable = true
+            isFocusable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpPx(6f)
+                setColor(currentPalette.selectionBg)
+                setStroke(dpInt(1f), currentPalette.dim)
+            }
+            setOnClickListener { applyDownloadedPlaylistFilter(pl) }
+        }
+        val cover = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dpInt(64f), dpInt(64f))
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(0xFF1A1A1A.toInt())
+            contentDescription = pl.title
+        }
+        val path = pl.coverPath
+        if (!path.isNullOrBlank()) {
+            Thread {
+                val bmp = try {
+                    BitmapFactory.decodeFile(path)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (bmp != null) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) cover.setImageBitmap(bmp)
+                    }
+                }
+            }.start()
+        }
+        val name = TextView(this).apply {
+            text = pl.title.ifBlank { "Playlist" }
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFEEEEEE.toInt())
+            layoutParams = LinearLayout.LayoutParams(dpInt(84f), LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dpInt(3f) }
+        }
+        val count = TextView(this).apply {
+            text = "${pl.count} canciones"
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFF888888.toInt())
+        }
+        card.addView(cover)
+        card.addView(name)
+        card.addView(count)
+        return card
+    }
+
+    /** Toca una playlist descargada: filtra sus canciones (o quita el filtro). */
+    private fun applyDownloadedPlaylistFilter(pl: LibraryRepository.DownloadedPlaylist) {
+        val names = pl.fileNames
+            .map { MediaStoreAudioWriter.normalizeName(it) }
+            .toSet()
+        if (downloadPlaylistFilter == names) {
+            downloadPlaylistFilter = null
+            downloadPlaylistTitle = ""
+            showBatchLine("Filtro de playlist quitado", 2000L)
+        } else {
+            downloadPlaylistFilter = names
+            downloadPlaylistTitle = pl.title
+            showBatchLine("Playlist: ${pl.title} (${names.size} canciones)", 2500L)
+        }
+        updateFilteredTracks()
+    }
+
+    /** "Todas las descargas": todas las canciones descargadas, incluidas las sueltas. */
+    private fun showAllDownloadsDialog() {
+        val dl = downloadedTracks()
+        if (dl.isEmpty()) {
+            showBatchLine("No hay descargas en la biblioteca", 2000L)
+            return
+        }
+        val labels = dl.map { t ->
+            val artist = t.artist.trim()
+            if (artist.isEmpty()) t.title else "${t.title} - $artist"
+        }.toTypedArray()
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Todas las descargas (${dl.size})")
+                .setItems(labels) { _, which ->
+                    val t = dl.getOrNull(which) ?: return@setItems
+                    val idx = tracks.indexOf(t)
+                    if (idx >= 0) {
+                        service?.playFrom(tracks, idx)
+                        setContentMode(ContentMode.LIBRARY)
+                    }
+                }
+                .setNegativeButton("Cerrar", null)
+        )
     }
 
     // ================= Reproducción / estado UI =================
@@ -2291,6 +2845,7 @@ class MainActivity : AppCompatActivity() {
         rowBitPerfectBar.visibility = View.VISIBLE
         updatePositionUi(eng.positionMs, eng.durationMs)
         handleTrackChanged(track)
+        updatePocketUi(eng)
         if (contentMode == ContentMode.UPCOMING) updateUpcoming(eng)
         if (contentMode == ContentMode.LYRICS && track != null) {
             val uri = track.uri.toString()
@@ -2353,7 +2908,16 @@ class MainActivity : AppCompatActivity() {
                 (positionMs.coerceIn(0L, durationMs) * 1000L / durationMs).toInt()
             } else 0
         }
+        // Modo Bolsillo: seekbar + tiempos + letras 3 líneas en cada tick.
+        if (pocketMode && !isSeekingPocket) {
+            tvPocketTimePos.text = fmtTime(positionMs)
+            tvPocketTimeDur.text = fmtTime(durationMs)
+            sbPocket.progress = if (durationMs > 0L) {
+                (positionMs.coerceIn(0L, durationMs) * 1000L / durationMs).toInt()
+            } else 0
+        }
         updateLyricsPosition(positionMs)
+        updatePocketLyrics(positionMs)
     }
 
     private fun handleTrackChanged(track: Track?) {
@@ -2394,6 +2958,9 @@ class MainActivity : AppCompatActivity() {
             coverImage.setImageBitmap(bitmap)
             coverImage.visibility = View.VISIBLE
             coverPlaceholder.visibility = View.GONE
+            if (::ivPocketCover.isInitialized) {
+                ivPocketCover.setImageBitmap(bitmap)
+            }
             if (updateAccent) {
                 animateAccentTo(AccentPalette.fromBitmap(bitmap))
             }
@@ -2401,6 +2968,9 @@ class MainActivity : AppCompatActivity() {
             coverImage.setImageDrawable(null)
             coverImage.visibility = View.GONE
             coverPlaceholder.visibility = View.VISIBLE
+            if (::ivPocketCover.isInitialized) {
+                ivPocketCover.setImageDrawable(null)
+            }
             if (updateAccent) {
                 applyAccentPalette(AccentPalette.DEFAULT)
             }
@@ -2460,6 +3030,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "Sin letra disponible (pulsa [Let] de nuevo para reintentar)"
             }
+            updatePocketLyrics(service?.playbackEngine()?.positionMs ?: 0L)
             return
         }
         if (lyr.lines.isEmpty()) {
@@ -2467,6 +3038,7 @@ class MainActivity : AppCompatActivity() {
             lyricsScroll.visibility = View.GONE
             tvLyricsEmpty.visibility = View.VISIBLE
             tvLyricsEmpty.text = "Sin letra disponible"
+            updatePocketLyrics(service?.playbackEngine()?.positionMs ?: 0L)
             return
         }
         tvLyricsHeader.text = "LETRA • ${lyr.lines.size} líneas" +
@@ -2542,6 +3114,7 @@ class MainActivity : AppCompatActivity() {
         }
         val pos = service?.playbackEngine()?.positionMs ?: 0L
         updateLyricsPosition(pos, forceScroll = true)
+        updatePocketLyrics(pos)
     }
 
     private fun updateLyricsPosition(positionMs: Long, forceScroll: Boolean = false) {
@@ -2644,15 +3217,138 @@ class MainActivity : AppCompatActivity() {
         setContentMode(next)
     }
 
+    /**
+     * Entra/sale del Modo Bolsillo con transición animada (alpha + scale
+     * suave, ~280 ms). Al entrar refresca el overlay (título/artista/
+     * carátula/letras/controles) y pinta el degradado OLED derivado de la
+     * paleta actual. Se sale con long-press en la carátula o en [BP].
+     */
     private fun togglePocketMode() {
         pocketMode = !pocketMode
         setContentMode(contentMode)
         refreshStatus()
+        if (pocketMode) {
+            // Letras en el overlay: si la pista actual aún no tiene letras
+            // cargadas, se piden en segundo plano (renderLyrics refresca las
+            // 3 líneas del bolsillo al terminar).
+            val track = service?.playbackEngine()?.currentTrack
+            if (track != null && lyricsForUri != track.uri.toString()) {
+                loadLyrics(track)
+            }
+            applyPocketBackground()
+            pocketOverlay.visibility = View.VISIBLE
+            pocketOverlay.alpha = 0f
+            pocketOverlay.scaleX = 0.92f
+            pocketOverlay.scaleY = 0.92f
+            pocketOverlay.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(280L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            pocketOverlay.animate()
+                .alpha(0f)
+                .scaleX(0.92f)
+                .scaleY(0.92f)
+                .setDuration(280L)
+                .setInterpolator(DecelerateInterpolator())
+                .withEndAction {
+                    pocketOverlay.visibility = View.GONE
+                    pocketOverlay.alpha = 1f
+                    pocketOverlay.scaleX = 1f
+                    pocketOverlay.scaleY = 1f
+                }
+                .start()
+        }
         Toast.makeText(
             this,
             if (pocketMode) "Bolsillo ON" else "Bolsillo OFF",
             Toast.LENGTH_SHORT
         ).show()
+    }
+
+    /**
+     * Fondo degradado del Modo Bolsillo derivado de [currentPalette]: negro
+     * OLED con tinte cálido/acento muy oscurecido (evita quemar píxeles y
+     * mantiene el texto legible).
+     */
+    private fun applyPocketBackground() {
+        if (!::pocketOverlay.isInitialized) return
+        val p = currentPalette
+        val warmTop = ColorUtils.blendARGB(p.dim, Color.BLACK, 0.82f)
+        val warmBottom = ColorUtils.blendARGB(p.primary, Color.BLACK, 0.72f)
+        val gd = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            orientation = GradientDrawable.TOP_BOTTOM
+            colors = intArrayOf(Color.BLACK, warmTop, warmBottom, Color.BLACK)
+        }
+        pocketOverlay.background = gd
+    }
+
+    /** Refresca título/artista/estados de controles del overlay Bolsillo. */
+    private fun updatePocketUi(eng: PlaybackEngine) {
+        if (!::pocketOverlay.isInitialized || !pocketMode) return
+        val track = eng.currentTrack
+        tvPocketTitle.text = track?.title?.takeIf { it.isNotBlank() } ?: "Sin reproducción"
+        tvPocketArtist.text = if (track == null) {
+            connectedDacName() ?: "Sin DAC USB"
+        } else {
+            track.artist.ifBlank { "—" }
+        }
+        tvPocketArtist.setTextColor(currentPalette.primary)
+        val playing = eng.state == PlaybackEngine.State.PLAYING
+        btnPocketPlay.setTextColor(
+            if (playing) currentPalette.primary else 0xFFEEEEEE.toInt()
+        )
+        applyToggleState(
+            btnPocketShuffle, eng.shuffleEnabled,
+            currentPalette.primary, currentPalette.selectionBg
+        )
+        applyToggleState(
+            btnPocketLoop, eng.loopMode != PlaybackEngine.LoopMode.OFF,
+            currentPalette.primary, currentPalette.selectionBg
+        )
+        applyToggleState(
+            btnPocketBp, eng.bitPerfectEnabled,
+            currentPalette.primary, currentPalette.selectionBg
+        )
+        updatePocketLyrics(eng.positionMs)
+    }
+
+    /**
+     * Letras del Modo Bolsillo: 3 líneas (anterior / actual / siguiente) a
+     * partir de [currentLyrics] + [currentLyricsOffsetMs]. La línea actual va
+     * centrada, brillante y en negrita; las vecinas atenuadas. Sin letras
+     * sincronizadas, las líneas vacías se ocultan limpiamente.
+     */
+    private fun updatePocketLyrics(positionMs: Long) {
+        if (!::pocketOverlay.isInitialized || !pocketMode) return
+        val lyr = currentLyrics
+        if (lyr == null || lyr.status != LyricsManager.Status.READY ||
+            lyr.mode != LyricsManager.Mode.SYNCED || lyr.lines.isEmpty()
+        ) {
+            // Sin letras sincronizadas: esconde las 3 líneas limpiamente.
+            tvPocketLyricPrev.visibility = View.GONE
+            tvPocketLyricCurr.visibility = View.GONE
+            tvPocketLyricNext.visibility = View.GONE
+            return
+        }
+        val idx = LyricsManager.activeIndex(lyr, positionMs, currentLyricsOffsetMs)
+        setPocketLyricLine(tvPocketLyricPrev, lyr.lines.getOrNull(idx - 1)?.text)
+        setPocketLyricLine(tvPocketLyricCurr, lyr.lines.getOrNull(idx)?.text)
+        setPocketLyricLine(tvPocketLyricNext, lyr.lines.getOrNull(idx + 1)?.text)
+    }
+
+    private fun setPocketLyricLine(tv: TextView, text: String?) {
+        if (text.isNullOrBlank()) {
+            tv.visibility = View.GONE
+            tv.text = ""
+        } else {
+            tv.visibility = View.VISIBLE
+            tv.text = text
+        }
     }
 
     private fun loadLyricsOrRetry(track: Track) {
@@ -2681,7 +3377,7 @@ class MainActivity : AppCompatActivity() {
         val items = eng.getUpcomingQueue()
         upcomingAdapter.items = items
         upcomingAdapter.notifyDataSetChanged()
-        tvUpcomingHeader.text = "SIGUIENTES (${items.size}) | Bucle (Sig volver)"
+        tvUpcomingHeader.text = "SIGUIENTES (${items.size}) | ≡ arrastra · swipe L/R"
         listUpcoming.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
         tvUpcomingEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         tvUpcomingEmpty.text = if (eng.loopMode == PlaybackEngine.LoopMode.OFF) {
@@ -2814,79 +3510,104 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private inner class UpcomingAdapter : BaseAdapter() {
+    /**
+     * Adapter de la cola [Sig] (RecyclerView): tap reproduce la pista; el
+     * drag & drop y el swipe los gestiona [upcomingItemTouchHelper]
+     * (la pista actual queda bloqueada).
+     */
+    private inner class UpcomingAdapter :
+        RecyclerView.Adapter<UpcomingAdapter.UpcomingViewHolder>() {
+
         var items: List<PlaybackEngine.UpcomingItem> = emptyList()
 
-        override fun getCount(): Int = items.size
-        override fun getItem(position: Int): Any = items[position]
-        override fun getItemId(position: Int): Long = items[position].queueIndex.toLong()
+        inner class UpcomingViewHolder(val rowView: View) :
+            RecyclerView.ViewHolder(rowView) {
+            val label: TextView = rowView.findViewById(R.id.tv_upcoming_label)
+            val title: TextView = rowView.findViewById(R.id.tv_upcoming_title)
+            val dur: TextView = rowView.findViewById(R.id.tv_upcoming_duration)
+            val handle: TextView = rowView.findViewById(R.id.tv_upcoming_handle)
+        }
 
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val view = convertView ?: LayoutInflater.from(this@MainActivity)
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): UpcomingViewHolder {
+            val view = LayoutInflater.from(parent.context)
                 .inflate(R.layout.item_upcoming, parent, false)
+            val holder = UpcomingViewHolder(view)
+            // Tap corto: reproducir esta pista.
+            view.setOnClickListener {
+                val pos = holder.bindingAdapterPosition
+                val item = items.getOrNull(pos) ?: return@setOnClickListener
+                service?.playbackEngine()?.playAt(item.queueIndex)
+                setContentMode(ContentMode.LIBRARY)
+            }
+            // Arrastre iniciado desde el handle ≡ (además del long-press
+            // general que ya habilita ItemTouchHelper).
+            holder.handle.setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    val pos = holder.bindingAdapterPosition
+                    val item = items.getOrNull(pos)
+                    val eng = service?.playbackEngine()
+                    if (item != null && (eng == null || item.queueIndex != eng.currentIndex)) {
+                        val found = listUpcoming.findContainingViewHolder(v)
+                        if (found != null) upcomingItemTouchHelper.startDrag(found)
+                    }
+                }
+                false
+            }
+            return holder
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: UpcomingViewHolder, position: Int) {
             val item = items[position]
             val tr = item.track
-            view.setBackgroundColor(Color.TRANSPARENT)
-            val label = view.findViewById<TextView>(R.id.tv_upcoming_label)
-            val title = view.findViewById<TextView>(R.id.tv_upcoming_title)
-            val dur = view.findViewById<TextView>(R.id.tv_upcoming_duration)
-            label.text = "[${item.label}]"
-            label.setTextColor(
+            holder.label.text = "[${item.label}]"
+            holder.label.setTextColor(
                 when (item.label) {
-                    "LOOP" -> accentPrimaryFor(view)
-                    "RND" -> accentDimFor(view)
+                    "LOOP" -> accentPrimaryFor(holder.rowView)
+                    "RND" -> accentDimFor(holder.rowView)
                     else -> 0xFF888888.toInt()
                 }
             )
-            label.setTypeface(Typeface.MONOSPACE, if (item.label == "LOOP") Typeface.BOLD else Typeface.NORMAL)
+            holder.label.setTypeface(
+                Typeface.MONOSPACE,
+                if (item.label == "LOOP") Typeface.BOLD else Typeface.NORMAL
+            )
             val artist = tr.artist.trim()
-            title.text = if (artist.isEmpty()) tr.title else "${tr.title} - $artist"
-            title.setTextColor(0xFFEEEEEE.toInt())
-            title.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
-            dur.text = fmtTime(tr.durationMs)
-            dur.setTextColor(0xFF888888.toInt())
-            // Edición de cola: subir/bajar/quitar (toque largo = más opciones).
-            view.findViewById<TextView>(R.id.tv_upcoming_up).setOnClickListener {
-                moveUpcomingItem(position, -1)
-            }
-            view.findViewById<TextView>(R.id.tv_upcoming_down).setOnClickListener {
-                moveUpcomingItem(position, 1)
-            }
-            view.findViewById<TextView>(R.id.tv_upcoming_remove).setOnClickListener {
-                removeUpcomingItem(position)
-            }
-            return view
+            holder.title.text = if (artist.isEmpty()) tr.title else "${tr.title} - $artist"
+            holder.title.setTextColor(0xFFEEEEEE.toInt())
+            holder.title.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+            holder.dur.text = fmtTime(tr.durationMs)
+            holder.dur.setTextColor(0xFF888888.toInt())
+            holder.handle.setTextColor(0xFF888888.toInt())
+            holder.handle.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+        }
+
+        /** Reordena la lista local durante el arrastre (UI fluida). */
+        fun moveItem(from: Int, to: Int) {
+            if (from !in items.indices || to !in items.indices || from == to) return
+            val mutable = items.toMutableList()
+            val moved = mutable.removeAt(from)
+            mutable.add(to, moved)
+            items = mutable
+            notifyItemMoved(from, to)
         }
     }
 
-    /** [↑]/[↓] en [Sig]: reordena la cola mostrada (mover a la posición vecina). */
-    private fun moveUpcomingItem(displayPos: Int, delta: Int) {
-        val eng = service?.playbackEngine() ?: return
-        val items = upcomingAdapter.items
-        if (displayPos !in items.indices) return
-        val item = items[displayPos]
-        if (item.queueIndex == eng.currentIndex) {
-            showBatchLine("La pista actual no se mueve", 2000L)
-            return
+    /** Etiqueta centrada del fondo de swipe ("Quitar" / "Siguiente"). */
+    private fun drawSwipeLabel(
+        c: Canvas,
+        areaLeft: Float,
+        areaRight: Float,
+        top: Float,
+        bottom: Float,
+        label: String
+    ) {
+        if (swipeLabelPaint.textSize <= 0f) {
+            swipeLabelPaint.textSize = 11f * resources.displayMetrics.density
         }
-        if (displayPos + delta !in items.indices) return
-        if (eng.moveUpcomingDisplay(displayPos, delta)) {
-            updateUpcomingIfVisible()
-        } else {
-            showBatchLine("No se puede mover más allá de la cola", 2000L)
-        }
-    }
-
-    /** [✕] en [Sig]: quita la pista de la cola (no la actual). */
-    private fun removeUpcomingItem(displayPos: Int) {
-        val eng = service?.playbackEngine() ?: return
-        val item = upcomingAdapter.items.getOrNull(displayPos) ?: return
-        if (!eng.removeQueueItem(item.queueIndex)) {
-            showBatchLine("La pista actual no se puede quitar", 2000L)
-            return
-        }
-        showBatchLine("Quitada de la cola: ${item.track.title}", 2000L)
-        updateUpcomingIfVisible()
+        val cy = (top + bottom) / 2f - (swipeLabelPaint.descent() + swipeLabelPaint.ascent()) / 2f
+        c.drawText(label, (areaLeft + areaRight) / 2f, cy, swipeLabelPaint)
     }
 
     private fun fmtTime(ms: Long): String {
@@ -3088,21 +3809,34 @@ class MainActivity : AppCompatActivity() {
             else -> "Buscando…"
         }
         llTidalResults?.removeAllViews()
+        // Cada búsqueda nueva invalida la playlist pendiente: sólo el lote de
+        // UNA playlist la registra al descargar (portada + downloaded_playlists).
+        pendingPlaylistInfo = null
         val api = tidalApiMgr()
         Thread {
+            var playlistInfo: TidalApiClient.PlaylistInfo? = null
             val results = when {
                 trackId != null -> api.fetchTrackById(session, trackId.toLong())
-                playlistUuid != null -> api.fetchPlaylistTracks(session, playlistUuid)
+                playlistUuid != null -> {
+                    // Info de la playlist (título, creador, nº pistas, portada
+                    // 640x640) para registrarla al descargar el lote completo.
+                    playlistInfo = api.fetchPlaylistInfo(session, playlistUuid)
+                    api.fetchPlaylistTracks(session, playlistUuid)
+                }
                 albumId != null -> api.fetchAlbumTracks(session, albumId)
                 else -> api.searchTracks(session, query)
             }
             val sourceLabel = when {
                 trackId != null -> "Track $trackId"
-                playlistUuid != null -> "Playlist $playlistUuid"
+                playlistUuid != null -> "Playlist ${playlistInfo?.title ?: playlistUuid}"
                 albumId != null -> "Álbum $albumId"
                 else -> null
             }
-            runOnUiThread { renderTidalResults(results, sourceLabel) }
+            val info = playlistInfo
+            runOnUiThread {
+                pendingPlaylistInfo = info
+                renderTidalResults(results, sourceLabel)
+            }
         }.start()
     }
 
@@ -3294,7 +4028,11 @@ class MainActivity : AppCompatActivity() {
         pbTidalBatch?.visibility = View.VISIBLE
         pbTidalBatch?.progress = 0
         themeTidalProgressBars()
-        if (!TidalDownloadService.startBatch(this, results, quality)) {
+        // Si el lote procede de una playlist, se registra al terminar
+        // (portada + downloaded_playlists.json); las pistas sueltas no.
+        val playlist = pendingPlaylistInfo
+        pendingPlaylistInfo = null
+        if (!TidalDownloadService.startBatch(this, results, quality, playlist)) {
             Toast.makeText(this, "Ya hay una descarga en curso", Toast.LENGTH_SHORT).show()
         }
     }
@@ -3353,5 +4091,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.postDelayed({
             if (saf != null) scanSaFTree(Uri.parse(saf)) else scanLibrary()
         }, 2000)
+        // Refresca la sección de playlists descargadas (downloaded_playlists.json).
+        mainHandler.postDelayed({ updateDownloadsSection() }, 2500)
     }
 }

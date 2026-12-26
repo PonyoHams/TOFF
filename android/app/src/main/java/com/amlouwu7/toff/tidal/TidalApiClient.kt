@@ -28,6 +28,9 @@ class TidalApiClient {
         private const val API_BASE = "https://api.tidal.com/v1"
         private const val USER_AGENT = "Mozilla/5.0"
 
+        /** Base de imágenes (portadas) — mismo host que TidalParsers. */
+        private const val IMAGES_BASE = "https://resources.tidal.com/images"
+
         /** Máximo de intentos por request (inicial + 2 reintentos). */
         private const val MAX_HTTP_ATTEMPTS = 3
     }
@@ -56,6 +59,19 @@ class TidalApiClient {
         val durationSec: Int,
         val coverUrl: String?,
         val allowStreaming: Boolean
+    )
+
+    /**
+     * Metadatos de una playlist (GET /v1/playlists/{uuid}): título, nº de
+     * pistas, creador y portada ([coverUrl] 640x640 vía IMAGES_BASE, o null
+     * si la API no trae squareImage/image).
+     */
+    data class PlaylistInfo(
+        val uuid: String,
+        val title: String,
+        val numberOfTracks: Int,
+        val creator: String,
+        val coverUrl: String?
     )
 
     /**
@@ -154,6 +170,41 @@ class TidalApiClient {
         } catch (t: Throwable) {
             lastError = "${t.javaClass.simpleName}: ${t.message}"
             emptyList()
+        }
+    }
+
+    /**
+     * Metadatos de una playlist: GET /v1/playlists/{uuid}?countryCode=…
+     * → title, numberOfTracks, creator y squareImage/image (URL de portada
+     * 640x640 vía IMAGES_BASE). null + [lastError] si la API falla.
+     */
+    fun fetchPlaylistInfo(
+        session: TidalAuthManager.Session,
+        playlistUuid: String
+    ): PlaylistInfo? {
+        lastError = null
+        lastHttpCode = 0
+        val url = "$API_BASE/playlists/$playlistUuid?countryCode=${session.countryCode}"
+        val json = getJson(url, session) ?: return null
+        return try {
+            val title = json.optString("title").ifBlank { "Playlist $playlistUuid" }
+            val numberOfTracks = json.optInt("numberOfTracks", 0)
+            val creator = json.optJSONObject("creator")?.optString("name").orEmpty()
+                .ifBlank { TidalParsers.extractName(json.opt("creator")) }
+            // squareImage tiene preferencia sobre image (mismo formato de id).
+            val coverId = json.optString("squareImage").ifBlank {
+                json.optString("image")
+            }
+            val coverUrl = if (coverId.isNotBlank()) {
+                "$IMAGES_BASE/${coverId.replace('/', '-')}/640x640.jpg"
+            } else {
+                null
+            }
+            Log.i(TAG, "fetchPlaylistInfo($playlistUuid): '$title' ($numberOfTracks)")
+            PlaylistInfo(playlistUuid, title, numberOfTracks, creator, coverUrl)
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            null
         }
     }
 

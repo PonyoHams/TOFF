@@ -9,6 +9,9 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import com.amlouwu7.toff.metadata.MetadataResolver
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 
 /**
  * Biblioteca local SIN root (Fase 1).
@@ -179,6 +182,97 @@ class LibraryRepository(private val context: Context) {
      * devuelve la lista actualizada para recargar UI/cola.
      */
     fun refreshAfterDownload(): List<Track> = scanMediaStore()
+
+    // ================= Playlists TIDAL descargadas =================
+
+    /**
+     * Playlist TIDAL descargada COMPLETA (registro persistente en
+     * `filesDir/downloaded_playlists.json`). Las pistas descargadas
+     * individualmente NO crean entradas: [fileNames] sólo lo rellena el lote
+     * de una playlist ([TidalDownloadService] → [saveDownloadedPlaylist]).
+     */
+    data class DownloadedPlaylist(
+        val uuid: String,
+        val title: String,
+        val creator: String,
+        val coverPath: String?,
+        val fileNames: List<String>,
+        val count: Int
+    )
+
+    private val playlistsFile: File
+        get() = File(context.filesDir, "downloaded_playlists.json")
+
+    /** Lee el registro de playlists descargadas (vacío si no existe/falla). */
+    fun loadDownloadedPlaylists(): List<DownloadedPlaylist> {
+        return try {
+            if (!playlistsFile.exists()) return emptyList()
+            val arr = JSONArray(playlistsFile.readText())
+            val out = ArrayList<DownloadedPlaylist>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val names = ArrayList<String>()
+                val nameArr = o.optJSONArray("fileNames")
+                if (nameArr != null) {
+                    for (j in 0 until nameArr.length()) {
+                        val n = nameArr.optString(j)
+                        if (n.isNotBlank()) names.add(n)
+                    }
+                }
+                val uuid = o.optString("uuid")
+                if (uuid.isBlank()) continue
+                out.add(
+                    DownloadedPlaylist(
+                        uuid = uuid,
+                        title = o.optString("title"),
+                        creator = o.optString("creator"),
+                        coverPath = o.optString("coverPath").ifBlank { null },
+                        fileNames = names,
+                        count = o.optInt("count", names.size)
+                    )
+                )
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Guarda/actualiza la entrada de una playlist descargada (mismo uuid →
+     * se reemplaza). Atomicidad suficiente para un registro de UI: se
+     * reescribe el JSON completo.
+     */
+    fun saveDownloadedPlaylist(entry: DownloadedPlaylist) {
+        try {
+            val arr = try {
+                if (playlistsFile.exists()) JSONArray(playlistsFile.readText())
+                else JSONArray()
+            } catch (_: Throwable) {
+                JSONArray()
+            }
+            for (i in 0 until arr.length()) {
+                if (arr.optJSONObject(i)?.optString("uuid") == entry.uuid) {
+                    arr.remove(i)
+                    break
+                }
+            }
+            val o = JSONObject()
+            o.put("uuid", entry.uuid)
+            o.put("title", entry.title)
+            o.put("creator", entry.creator)
+            o.put("coverPath", entry.coverPath ?: "")
+            o.put("count", entry.count)
+            val names = JSONArray()
+            entry.fileNames.forEach { names.put(it) }
+            o.put("fileNames", names)
+            arr.put(o)
+            playlistsFile.writeText(arr.toString(2))
+            Log.i(TAG, "saveDownloadedPlaylist: ${entry.title} (${entry.count})")
+        } catch (t: Throwable) {
+            Log.w(TAG, "saveDownloadedPlaylist falló", t)
+        }
+    }
 
     /**
      * Escanea recursivamente un árbol SAF (máx. 8 niveles de profundidad).

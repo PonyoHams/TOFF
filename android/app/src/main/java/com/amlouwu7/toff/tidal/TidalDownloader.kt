@@ -231,6 +231,37 @@ class TidalDownloader(
     }
 
     /**
+     * Descarga la portada de una playlist a
+     * `filesDir/playlist_covers/<uuid>.jpg` (registro de playlists
+     * descargadas). Devuelve la ruta absoluta o null si falla (la UI sigue
+     * funcionando sin portada).
+     */
+    fun downloadPlaylistCover(
+        session: TidalAuthManager.Session,
+        coverUrl: String,
+        uuid: String
+    ): String? {
+        return try {
+            val dir = File(context.filesDir, "playlist_covers")
+            if (!dir.exists()) dir.mkdirs()
+            val dest = File(dir, "$uuid.jpg")
+            withStream(session, coverUrl) { input ->
+                dest.outputStream().buffered().use { input.copyTo(it) }
+            }
+            if (dest.length() > 0L) {
+                Log.i(TAG, "Portada playlist $uuid → ${dest.absolutePath}")
+                dest.absolutePath
+            } else {
+                dest.delete()
+                null
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "downloadPlaylistCover($uuid) falló", t)
+            null
+        }
+    }
+
+    /**
      * Cascada FLAC-only para un trackId concreto. Éxito → Result con el FLAC
      * guardado; fallo → Result con diagnóstico EXACTO acumulado por calidad.
      */

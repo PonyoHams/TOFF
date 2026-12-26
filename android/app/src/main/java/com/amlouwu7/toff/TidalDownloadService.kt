@@ -86,6 +86,14 @@ class TidalDownloadService : Service() {
         @Volatile private var pendingTrack: TidalApiClient.SearchResult? = null
         @Volatile private var pendingQuality: String = TidalDownloader.Q_LOSSLESS
 
+        /**
+         * Playlist de la que procede el lote (portada + metadatos). Sólo se
+         * rellena al descargar una playlist COMPLETA: al terminar se registra
+         * en filesDir/downloaded_playlists.json con su portada TIDAL. Las
+         * pistas sueltas (startTrack) nunca crean entradas de playlist.
+         */
+        @Volatile private var pendingPlaylist: TidalApiClient.PlaylistInfo? = null
+
         @Volatile private var jobRunning = false
 
         /**
@@ -98,15 +106,21 @@ class TidalDownloadService : Service() {
 
         val isBusy: Boolean get() = jobRunning
 
-        /** Encola un lote completo. false si ya hay un trabajo en curso. */
+        /**
+         * Encola un lote completo. [playlist] (opcional) identifica la
+         * playlist de origen para registrarla al terminar. false si ya hay
+         * un trabajo en curso.
+         */
         fun startBatch(
             context: Context,
             results: List<TidalApiClient.SearchResult>,
-            quality: String
+            quality: String,
+            playlist: TidalApiClient.PlaylistInfo? = null
         ): Boolean {
             if (jobRunning || results.isEmpty()) return false
             pendingBatch = results.toList()
             pendingTrack = null
+            pendingPlaylist = playlist
             pendingQuality = quality
             jobRunning = true
             ContextCompat.startForegroundService(
@@ -125,6 +139,7 @@ class TidalDownloadService : Service() {
             if (jobRunning) return false
             pendingBatch = null
             pendingTrack = result
+            pendingPlaylist = null
             pendingQuality = quality
             jobRunning = true
             ContextCompat.startForegroundService(
@@ -167,8 +182,10 @@ class TidalDownloadService : Service() {
         when (intent?.action) {
             ACTION_BATCH -> {
                 val batch = pendingBatch
+                val playlist = pendingPlaylist
                 pendingBatch = null
-                if (batch != null) runBatchJob(batch, pendingQuality)
+                pendingPlaylist = null
+                if (batch != null) runBatchJob(batch, pendingQuality, playlist)
             }
             ACTION_TRACK -> {
                 val track = pendingTrack
@@ -181,7 +198,11 @@ class TidalDownloadService : Service() {
 
     // ================= Lote =================
 
-    private fun runBatchJob(batch: List<TidalApiClient.SearchResult>, quality: String) {
+    private fun runBatchJob(
+        batch: List<TidalApiClient.SearchResult>,
+        quality: String,
+        playlist: TidalApiClient.PlaylistInfo? = null
+    ) {
         Thread({
             var executor: ExecutorService? = null
             try {
@@ -260,6 +281,10 @@ class TidalDownloadService : Service() {
                     }
                     val seenIds = ConcurrentHashMap.newKeySet<Long>()
                     val seenNames = ConcurrentHashMap.newKeySet<String>()
+                    // Nombres de archivo disponibles al terminar (descargadas
+                    // ahora u omitidas porque ya existían): alimentan el
+                    // registro de playlist descargada.
+                    val savedNames = ConcurrentHashMap.newKeySet<String>()
                     executor = Executors.newFixedThreadPool(concurrency)
                     for ((idx, r) in batch.withIndex()) {
                         executor.execute {
@@ -282,6 +307,7 @@ class TidalDownloadService : Service() {
                                     MediaStoreAudioWriter.existsAudio(this, expectedName, safTree)
                                 if (exists) {
                                     skipped.incrementAndGet()
+                                    savedNames.add(expectedName)
                                     addLog("$tag ↷ ya existe/duplicada: ${r.title}")
                                     return@execute
                                 }
@@ -295,9 +321,15 @@ class TidalDownloadService : Service() {
                                 }
                                 if (res.success) {
                                     ok.incrementAndGet()
+                                    savedNames.add(res.fileName ?: expectedName)
                                     addLog("$tag ✓ ${res.fileName ?: r.title} (${res.realQuality})")
                                 } else if (res.skipped) {
                                     skipped.incrementAndGet()
+                                    // Sólo cuenta si el skip es "ya existe"
+                                    // (un skip "sin .flac" no deja archivo).
+                                    if (res.message.contains("ya existe")) {
+                                        savedNames.add(expectedName)
+                                    }
                                     addLog("$tag ↷ ${r.title}: ${res.message}")
                                 } else {
                                     failed.incrementAndGet()
@@ -325,6 +357,11 @@ class TidalDownloadService : Service() {
                         "Fin lote: ${ok.get()} descargadas · ${skipped.get()} omitidas " +
                             "(existentes) · ${failed.get()} fallidas"
                     )
+                    // Playlist completa: registrar portada + entradas en
+                    // filesDir/downloaded_playlists.json (idempotente por uuid).
+                    if (playlist != null) {
+                        registerDownloadedPlaylist(playlist, savedNames.toList())
+                    }
                     publish(
                         ProgressSnapshot(
                             summary = "Lote: ${batch.size}/${batch.size} (100%) • $concurrency hilos • " +
@@ -446,6 +483,48 @@ class TidalDownloadService : Service() {
     }
 
     // ================= Locks / notificación / helpers =================
+
+    /**
+     * Registra (o actualiza) una playlist descargada COMPLETA:
+     *  1. Descarga la portada TIDAL a filesDir/playlist_covers/<uuid>.jpg.
+     *  2. Guarda/actualiza filesDir/downloaded_playlists.json con
+     *     { uuid, title, creator, coverPath, fileNames, count } fusionando
+     *     los nombres de una descarga previa del mismo uuid.
+     */
+    private fun registerDownloadedPlaylist(
+        playlist: TidalApiClient.PlaylistInfo,
+        fileNames: List<String>
+    ) {
+        try {
+            var coverPath: String? = null
+            val session = try {
+                auth.validSession()
+            } catch (_: Throwable) {
+                null
+            }
+            if (session != null && !playlist.coverUrl.isNullOrBlank()) {
+                coverPath = downloader.downloadPlaylistCover(
+                    session, playlist.coverUrl, playlist.uuid
+                )
+            }
+            val repo = LibraryRepository(this)
+            val existing = repo.loadDownloadedPlaylists()
+                .firstOrNull { it.uuid == playlist.uuid }
+            val merged = (fileNames + (existing?.fileNames ?: emptyList())).distinct()
+            repo.saveDownloadedPlaylist(
+                LibraryRepository.DownloadedPlaylist(
+                    uuid = playlist.uuid,
+                    title = playlist.title.ifBlank { existing?.title.orEmpty() },
+                    creator = playlist.creator.ifBlank { existing?.creator.orEmpty() },
+                    coverPath = coverPath ?: existing?.coverPath,
+                    fileNames = merged,
+                    count = merged.size
+                )
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerDownloadedPlaylist falló", t)
+        }
+    }
 
     private fun publish(snapshot: ProgressSnapshot) {
         val listener = progressListener ?: return

@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- Raíz FrameLayout: permite el overlay "Modo Bolsillo" (pocket_overlay)
+     por encima de toda la UI normal. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/toff_bg"
-    android:orientation="vertical">
+    android:background="@color/toff_bg">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
     <!-- Fila superior discreta: utilidades no-root (menú) y estado de escaneo -->
     <LinearLayout
@@ -569,6 +575,52 @@
                     android:textSize="9sp" />
             </LinearLayout>
 
+            <!-- Descargas TIDAL: acceso "Todas las descargas" + cuadrícula
+                 horizontal de playlists descargadas (portada TIDAL, nombre y
+                 nº de canciones). Se rellena desde MainActivity. -->
+            <LinearLayout
+                android:id="@+id/downloads_section"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/btn_all_downloads"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="?android:attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:paddingStart="8dp"
+                    android:paddingTop="5dp"
+                    android:paddingEnd="8dp"
+                    android:paddingBottom="5dp"
+                    android:singleLine="true"
+                    android:text="⬇ Todas las descargas"
+                    android:textColor="#EB2337"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <HorizontalScrollView
+                    android:id="@+id/downloads_playlists_scroll"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:overScrollMode="never"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp"
+                    android:scrollbars="none"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:id="@+id/downloads_playlists_row"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+            </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/search_row"
                 android:layout_width="match_parent"
@@ -722,16 +774,14 @@
                 android:textSize="10sp"
                 android:textStyle="bold" />
 
-            <ListView
+            <!-- Cola editable: RecyclerView + ItemTouchHelper (drag & drop y
+                 swipe). El layoutManager se fija en MainActivity. -->
+            <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/list_upcoming"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
                 android:layout_weight="1"
                 android:background="#000000"
-                android:cacheColorHint="#000000"
-                android:divider="#000000"
-                android:dividerHeight="0dp"
-                android:listSelector="@android:color/transparent"
                 android:overScrollMode="never"
                 android:scrollbars="none" />
 
@@ -748,4 +798,258 @@
                 android:visibility="gone" />
         </LinearLayout>
     </FrameLayout>
-</LinearLayout>
+    </LinearLayout>
+
+    <!-- ===== Modo Bolsillo (estilo TIDAL) =====
+         Overlay full-screen: degradado OLED derivado de currentPalette,
+         carátula grande, título/artista, letras sincronizadas en 3 líneas
+         (anterior atenuada / actual brillante en negrita / siguiente
+         atenuada), seekbar con tiempos y controles completos. Se anima con
+         alpha + scale (~280 ms) y se sale con long-press en la carátula o
+         en [BP]. -->
+    <FrameLayout
+        android:id="@+id/pocket_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingStart="20dp"
+            android:paddingTop="16dp"
+            android:paddingEnd="20dp"
+            android:paddingBottom="16dp">
+
+            <ImageView
+                android:id="@+id/iv_pocket_cover"
+                android:layout_width="220dp"
+                android:layout_height="220dp"
+                android:contentDescription="Carátula"
+                android:scaleType="centerCrop" />
+
+            <TextView
+                android:id="@+id/tv_pocket_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:singleLine="true"
+                android:text="Sin reproducción"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_pocket_artist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:singleLine="true"
+                android:text="—"
+                android:textColor="#EB2337"
+                android:textSize="11sp" />
+
+            <!-- Letras sincronizadas: 3 líneas (prev/curr/next). Sin letras
+                 sincronizadas, las líneas vacías se ocultan limpiamente. -->
+            <TextView
+                android:id="@+id/tv_pocket_lyric_prev"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:textColor="#66888888"
+                android:textSize="10sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tv_pocket_lyric_curr"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tv_pocket_lyric_next"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:textColor="#66888888"
+                android:textSize="10sp"
+                android:visibility="gone" />
+
+            <!-- Seek: tiempo actual + barra fina + duración -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="30dp"
+                android:layout_marginTop="12dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tv_pocket_time_pos"
+                    android:layout_width="44dp"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="00:00"
+                    android:textColor="#EEEEEE"
+                    android:textSize="10sp" />
+
+                <SeekBar
+                    android:id="@+id/sb_pocket"
+                    android:layout_width="0dp"
+                    android:layout_height="24dp"
+                    android:layout_weight="1"
+                    android:background="@android:color/transparent"
+                    android:max="1000"
+                    android:progressDrawable="@drawable/seekbar_toff"
+                    android:splitTrack="false"
+                    android:thumb="@drawable/seekbar_thumb" />
+
+                <TextView
+                    android:id="@+id/tv_pocket_time_dur"
+                    android:layout_width="44dp"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:gravity="end"
+                    android:text="00:00"
+                    android:textColor="#888888"
+                    android:textSize="10sp" />
+            </LinearLayout>
+
+            <!-- Controles: aleatorio / prev / play-pausa / next / repeat / [BP] -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btn_pocket_shuffle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:padding="6dp"
+                    android:text="[Rnd]"
+                    android:textColor="#EEEEEE"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/btn_pocket_prev"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:padding="6dp"
+                    android:text="[⏮]"
+                    android:textColor="#EEEEEE"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/btn_pocket_play"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:padding="6dp"
+                    android:text="[⏯]"
+                    android:textColor="#EB2337"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btn_pocket_next"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:padding="6dp"
+                    android:text="[⏭]"
+                    android:textColor="#EEEEEE"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/btn_pocket_loop"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:padding="6dp"
+                    android:text="[Lop]"
+                    android:textColor="#EEEEEE"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/btn_pocket_bp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:padding="6dp"
+                    android:text="[BP]"
+                    android:textColor="#EEEEEE"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:fontFamily="monospace"
+                android:text="long-press en carátula o [BP] para salir"
+                android:textColor="#888888"
+                android:textSize="9sp" />
+        </LinearLayout>
+    </FrameLayout>
+</FrameLayout>

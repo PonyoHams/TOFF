@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- [BP] Bit-Perfect OFF: glifos "[BP]" monocromos (blanco) sin punto.
+     24dp / viewport 24. Trazo redondeado estilo terminal. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Corchete izquierdo [ -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M7.2,5.6 L5.2,5.6 L5.2,14.4 L7.2,14.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.4" />
+
+    <!-- Letra B -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M8.9,7.2 L8.9,12.8 M8.9,7.2 L10.2,7.2 C11.3,7.2 11.3,10 10.2,10 L8.9,10 M8.9,10 L10.4,10 C11.5,10 11.5,12.8 10.4,12.8 L8.9,12.8"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.4" />
+
+    <!-- Letra P -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12.6,7.2 L12.6,12.8 M12.6,7.2 L14.1,7.2 C15.3,7.2 15.3,10 14.1,10 L12.6,10"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.4" />
+
+    <!-- Corchete derecho ] -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16.4,5.6 L18.4,5.6 L18.4,14.4 L16.4,14.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.4" />
+</vector>

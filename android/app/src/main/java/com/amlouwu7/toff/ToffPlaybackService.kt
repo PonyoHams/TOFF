@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.media.AudioManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -26,8 +27,10 @@ import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.media.VolumeProviderCompat
 import androidx.media.session.MediaButtonReceiver
 import com.amlouwu7.toff.audio.AudioOutputBackend
+import com.amlouwu7.toff.audio.BitPerfectVolumeOverlay
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.engine.PlaybackEngine
@@ -56,14 +59,19 @@ class ToffPlaybackService : Service() {
         const val ACTION_PREV = "com.amlouwu7.toff.action.PREV"
         const val ACTION_STOP = "com.amlouwu7.toff.action.STOP"
         const val ACTION_TOGGLE_SHUFFLE = "com.amlouwu7.toff.action.TOGGLE_SHUFFLE"
+        const val ACTION_TOGGLE_BP = "com.amlouwu7.toff.action.TOGGLE_BP"
         const val ACTION_RESYNC_LIBRARY = "com.amlouwu7.toff.action.RESYNC_LIBRARY"
         const val ACTION_VOL_DOWN = "com.amlouwu7.toff.action.VOL_DOWN"
         const val ACTION_VOL_UP = "com.amlouwu7.toff.action.VOL_UP"
         const val ACTION_VOL_RESET = "com.amlouwu7.toff.action.VOL_RESET"
 
+        /** Muestra la barra de volumen BP flotante (SYSTEM_ALERT_WINDOW). */
+        const val ACTION_SHOW_BP_VOLUME = "com.amlouwu7.toff.action.SHOW_BP_VOLUME"
+
         private const val TAG = "ToffPlaybackService"
         private const val MEDIA_KEY_DEBOUNCE_MS = 250L
         private const val CUSTOM_ACTION_SHUFFLE = "com.amlouwu7.toff.custom.SHUFFLE"
+        const val CUSTOM_ACTION_BP = "com.amlouwu7.toff.custom.BP"
     }
 
     private val channelId = "toff_playback"
@@ -94,6 +102,35 @@ class ToffPlaybackService : Service() {
     private val mediaKeyLock = Any()
     private var lastMediaKeyCode = KeyEvent.KEYCODE_UNKNOWN
     private var lastMediaKeyAt = 0L
+
+    /**
+     * VolumeProviderCompat que enruta el control de volumen del sistema
+     * (MediaSession) al volumen hardware del DAC cuando [BP] está ON y la
+     * salida es USB Direct — respaldo sin necesidad de overlay flotante.
+     * Se adjunta/retira en updateMediaSession según el modo activo.
+     */
+    private val dacVolumeProvider = object : VolumeProviderCompat(
+        VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE,
+        100,
+        100
+    ) {
+        override fun onSetVolumeTo(volume: Int) {
+            engine.setHardwareVolume(volume)
+            dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
+            refreshNotification(force = true)
+            refreshVolumeNotification()
+        }
+
+        override fun onAdjustVolume(direction: Int) {
+            if (direction == AudioManager.ADJUST_SAME) return
+            engine.adjustHardwareVolume(if (direction > 0) 5 else -5)
+            dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
+            refreshNotification(force = true)
+            refreshVolumeNotification()
+        }
+    }
+
+    private var volumeProviderAttached = false
 
     private val engineListener = object : PlaybackEngine.Listener {
         override fun onTrackStarted(track: Track, format: PcmFormat?, backend: AudioOutputBackend?) {
@@ -200,11 +237,17 @@ class ToffPlaybackService : Service() {
                 }
 
                 override fun onCustomAction(action: String?, extras: Bundle?) {
-                    if (action == CUSTOM_ACTION_SHUFFLE) {
-                        engine.toggleShuffle()
-                        refreshNotification(force = true)
-                    } else {
-                        super.onCustomAction(action, extras)
+                    when (action) {
+                        CUSTOM_ACTION_SHUFFLE -> {
+                            engine.toggleShuffle()
+                            refreshNotification(force = true)
+                        }
+                        CUSTOM_ACTION_BP -> {
+                            engine.toggleBitPerfect()
+                            refreshNotification(force = true)
+                            refreshVolumeNotification()
+                        }
+                        else -> super.onCustomAction(action, extras)
                     }
                 }
             })
@@ -256,6 +299,14 @@ class ToffPlaybackService : Service() {
             ACTION_TOGGLE_SHUFFLE -> {
                 engine.toggleShuffle()
                 refreshNotification(force = true)
+            }
+            ACTION_TOGGLE_BP -> {
+                engine.toggleBitPerfect()
+                refreshNotification(force = true)
+                refreshVolumeNotification()
+            }
+            ACTION_SHOW_BP_VOLUME -> {
+                if (engine.bitPerfectEnabled) showBpVolumeOverlay()
             }
             ACTION_STOP -> {
                 engine.stopPlayback()
@@ -451,7 +502,7 @@ class ToffPlaybackService : Service() {
         val durationMs = effectiveDurationMs()
         val elapsedMs = engine.positionMs
 
-        // Sin tiempos en la clave: mientras no cambien estado/pista/shuffle,
+        // Sin tiempos en la clave: mientras no cambien estado/pista/shuffle/[BP],
         // NO se reconstruye la notificación (nm.notify) cada segundo.
         val key = buildString {
             append(stateStr).append('|')
@@ -459,7 +510,8 @@ class ToffPlaybackService : Service() {
             append(title).append('|')
             append(sub).append('|')
             append(durationMs).append('|')
-            append(engine.shuffleEnabled)
+            append(engine.shuffleEnabled).append('|')
+            append(engine.bitPerfectEnabled)
         }
         // La metadata solo se regenera al cambiar de pista o cuando se fuerza
         // (play/pause, shuffle, arte…), nunca por el paso de los segundos.
@@ -545,10 +597,19 @@ class ToffPlaybackService : Service() {
             shuffleLabel,
             shuffleIcon
         ).build()
+        val bpOn = engine.bitPerfectEnabled
+        val bpLabel = if (bpOn) "Bit-Perfect: ON" else "Bit-Perfect"
+        val bpIcon = if (bpOn) R.drawable.ic_bp_on else R.drawable.ic_bp_off
+        val bpAction = PlaybackStateCompat.CustomAction.Builder(
+            CUSTOM_ACTION_BP,
+            bpLabel,
+            bpIcon
+        ).build()
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(actions)
                 .addCustomAction(shuffleAction)
+                .addCustomAction(bpAction)
                 .setState(
                     pbState,
                     safePos,
@@ -557,6 +618,47 @@ class ToffPlaybackService : Service() {
                 )
                 .build()
         )
+
+        // [BP] + USB Direct: el control de volumen del sistema enruta al
+        // hardware del DAC (respaldo sin overlay). En cualquier otro modo
+        // vuelve al stream local del sistema.
+        val wantRemoteVolume = engine.bitPerfectEnabled &&
+            engine.activeBackend?.mode == OutputMode.USB_BIT_PERFECT
+        if (wantRemoteVolume != volumeProviderAttached) {
+            volumeProviderAttached = wantRemoteVolume
+            try {
+                if (wantRemoteVolume) {
+                    dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
+                    mediaSession.setPlaybackToRemote(dacVolumeProvider)
+                } else {
+                    mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+                }
+            } catch (_: Throwable) {
+            }
+        } else if (wantRemoteVolume) {
+            dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
+        }
+    }
+
+    /**
+     * Barra de volumen BP flotante (SYSTEM_ALERT_WINDOW) invocada desde la
+     * notificación de volumen ("Barra BP") o cualquier acción rápida: slider
+     * vertical lateral derecho estilo OLED con auto-oculto a los 2.5 s.
+     */
+    private fun showBpVolumeOverlay() {
+        if (!BitPerfectVolumeOverlay.canDrawOverlays(this)) return
+        val accent = cachedArt?.let { AccentPalette.fromBitmap(it).primary }
+            ?: AccentPalette.DEFAULT.primary
+        BitPerfectVolumeOverlay.show(
+            context = applicationContext,
+            initialPercent = engine.hardwareVolumePercent,
+            accentColor = accent,
+            durationMs = 2500L
+        ) { pct ->
+            engine.setHardwareVolume(pct)
+            refreshNotification(force = true)
+            refreshVolumeNotification()
+        }
     }
 
     private fun actionServiceIntent(action: String, req: Int): PendingIntent =
@@ -584,6 +686,9 @@ class ToffPlaybackService : Service() {
         val shuffleEnabled = engine.shuffleEnabled
         val shuffleIcon = if (shuffleEnabled) R.drawable.ic_shuffle_on else R.drawable.ic_shuffle_off
         val shuffleLabel = if (shuffleEnabled) "Aleatorio: ON" else "Aleatorio"
+        val bpOn = engine.bitPerfectEnabled
+        val bpIcon = if (bpOn) R.drawable.ic_bp_on else R.drawable.ic_bp_off
+        val bpLabel = if (bpOn) "Bit-Perfect: ON" else "Bit-Perfect"
         val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_toff_notif)
             .setContentTitle(title)
@@ -600,7 +705,11 @@ class ToffPlaybackService : Service() {
             )
             .addAction(android.R.drawable.ic_media_next, "Siguiente", actionServiceIntent(ACTION_NEXT, 3))
             .addAction(shuffleIcon, shuffleLabel, actionServiceIntent(ACTION_TOGGLE_SHUFFLE, 5))
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar", actionServiceIntent(ACTION_STOP, 4))
+            // [BP] junto a anterior/play/siguiente/aleatorio. MediaStyle admite
+            // 5 acciones: [BP] ocupa el hueco de "Cerrar" (STOP sigue
+            // disponible desde la app y el servicio se detiene solo al
+            // terminarse el proceso).
+            .addAction(bpIcon, bpLabel, actionServiceIntent(ACTION_TOGGLE_BP, 6))
             .setStyle(
                 androidx.media.app.NotificationCompat.MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
@@ -671,6 +780,9 @@ class ToffPlaybackService : Service() {
             .addAction(0, "Vol -", actionReceiverIntent("VOL_DOWN", 11))
             .addAction(0, "50%", actionReceiverIntent("VOL_RESET", 12))
             .addAction(0, "Vol +", actionReceiverIntent("VOL_UP", 13))
+            // Barra de volumen BP flotante sobre otras apps (requiere el
+            // permiso opcional SYSTEM_ALERT_WINDOW).
+            .addAction(0, "Barra BP", actionServiceIntent(ACTION_SHOW_BP_VOLUME, 14))
             .build()
         getSystemService(NotificationManager::class.java).notify(notifVolId, n)
     }
@@ -698,6 +810,7 @@ class ToffPlaybackService : Service() {
     override fun onDestroy() {
         engine.removeListener(engineListener)
         engine.release()
+        BitPerfectVolumeOverlay.hide()
         if (::mediaSession.isInitialized) {
             mediaSession.isActive = false
             mediaSession.release()
