@@ -329,7 +329,14 @@ class PlaybackEngine(private val context: Context) {
         setLoopMode(next)
     }
 
-    /** Volumen hardware del DAC en pasos de 5% (0..100). 100 = 0 dB. */
+    /** true mientras el usuario muteó por hardware el Feature Unit del DAC
+     *  (MediaSession ADJUST_MUTE / ADJUST_TOGGLE_MUTE). */
+    @Volatile
+    var hardwareMuted: Boolean = false
+        private set
+
+    /** Volumen hardware del DAC en pasos de 5% (0..100). 100 = 0 dB.
+     *  No bloquea: [UsbDirectBackend.setVolume] encola al hilo dedicado. */
     fun setHardwareVolume(percent: Int) {
         val v = percent.coerceIn(0, 100)
         hardwareVolumePercent = v
@@ -338,7 +345,8 @@ class PlaybackEngine(private val context: Context) {
         if (be is UsbDirectBackend) {
             try {
                 be.setVolume(v)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "setHardwareVolume($v): UsbDirectBackend.setVolume falló", t)
             }
         }
         // Cambio de volumen del usuario → guarda el perfil del DAC conectado.
@@ -347,6 +355,23 @@ class PlaybackEngine(private val context: Context) {
     }
 
     fun adjustHardwareVolume(delta: Int) = setHardwareVolume(hardwareVolumePercent + delta)
+
+    /** Mute/unmute del Feature Unit del DAC (nativeSetMute vía backend USB). */
+    fun setHardwareMuted(muted: Boolean) {
+        if (hardwareMuted == muted) return
+        hardwareMuted = muted
+        val be = activeBackend
+        if (be is UsbDirectBackend) {
+            try {
+                be.setHardwareMuted(muted)
+            } catch (t: Throwable) {
+                Log.w(TAG, "setHardwareMuted($muted): falló", t)
+            }
+        }
+        notifyStateChanged()
+    }
+
+    fun toggleHardwareMute() = setHardwareMuted(!hardwareMuted)
 
     /**
      * Configura el crossfade entre pistas y lo persiste en toff_prefs.
@@ -2159,6 +2184,9 @@ class PlaybackEngine(private val context: Context) {
                         usb.sourceBitDepth = fn.sourceFormat?.bitsPerSample ?: fmt.bitsPerSample
                         usb.volumePercent = hardwareVolumePercent
                         if (usb.open(fmt)) {
+                            // Re-aplica el mute del usuario (si lo había pedido
+                            // antes de esta pista): open() deja el FU unmuteado.
+                            if (hardwareMuted) usb.setHardwareMuted(true)
                             return Session(sessionEpoch, track, fn, usb, fmt, fn.sourceFormat)
                         }
                         usb.close()

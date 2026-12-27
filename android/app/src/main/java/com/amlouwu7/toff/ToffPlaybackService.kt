@@ -66,6 +66,11 @@ class ToffPlaybackService : Service() {
 
         private const val TAG = "ToffPlaybackService"
         private const val MEDIA_KEY_DEBOUNCE_MS = 250L
+
+        /** Ventana (ms) durante la cual el usuario está ajustando activamente
+         *  el volumen: se evitan refreshNotification(force=true) redundantes y
+         *  setCurrentVolume() con valores obsoletos en ese lapso. */
+        private const val USER_VOLUME_SETTLE_MS = 1500L
         private const val CUSTOM_ACTION_SHUFFLE = "com.amlouwu7.toff.custom.SHUFFLE"
         const val CUSTOM_ACTION_BP = "com.amlouwu7.toff.custom.BP"
     }
@@ -119,18 +124,51 @@ class ToffPlaybackService : Service() {
         100
     ) {
         override fun onSetVolumeTo(volume: Int) {
+            markUserVolumeChange()
             engine.setHardwareVolume(volume)
             setCurrentVolume(engine.hardwareVolumePercent)
         }
 
         override fun onAdjustVolume(direction: Int) {
-            if (direction == AudioManager.ADJUST_SAME) return
-            engine.adjustHardwareVolume(if (direction > 0) 5 else -5)
+            // Manejo EXPLÍCITO de las direcciones de AudioManager: antes se
+            // asumía "cualquier entero > 0 = +5%", lo que confundía
+            // ADJUST_MUTE(-3)/ADJUST_UNMUTE(-2)/ADJUST_TOGGLE_MUTE(-4) con
+            // bajar/subir el volumen.
+            when (direction) {
+                AudioManager.ADJUST_RAISE ->
+                    engine.setHardwareVolume(engine.hardwareVolumePercent + 5)
+                AudioManager.ADJUST_LOWER ->
+                    engine.setHardwareVolume(engine.hardwareVolumePercent - 5)
+                AudioManager.ADJUST_MUTE -> engine.setHardwareMuted(true)
+                AudioManager.ADJUST_UNMUTE -> engine.setHardwareMuted(false)
+                AudioManager.ADJUST_TOGGLE_MUTE -> engine.toggleHardwareMute()
+                AudioManager.ADJUST_SAME -> { /* sin cambio: sólo re-sincroniza */ }
+                else -> {
+                    Log.w(TAG, "onAdjustVolume: dirección desconocida=$direction (se ignora)")
+                    return
+                }
+            }
+            markUserVolumeChange()
             setCurrentVolume(engine.hardwareVolumePercent)
         }
     }
 
     private var volumeProviderAttached = false
+
+    /** elapsedRealtime del último cambio de volumen MANUAL (slider del
+     *  sistema / teclas). Mientras esté "fresco" (<[USER_VOLUME_SETTLE_MS]),
+     *  updateMediaSession() NO pisa dacVolumeProvider.setCurrentVolume() con
+     *  un valor potencialmente viejo y el onStateChanged que dispara
+     *  engine.setHardwareVolume no reconstruye la notificación con
+     *  force=true (parpadeos en cada tick del slider). */
+    private var lastUserVolumeChangeMs = 0L
+
+    private fun markUserVolumeChange() {
+        lastUserVolumeChangeMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun userVolumeRecentlyChanged(): Boolean =
+        SystemClock.elapsedRealtime() - lastUserVolumeChangeMs < USER_VOLUME_SETTLE_MS
 
     private val engineListener = object : PlaybackEngine.Listener {
         override fun onTrackStarted(track: Track, format: PcmFormat?, backend: AudioOutputBackend?) {
@@ -142,7 +180,11 @@ class ToffPlaybackService : Service() {
         }
 
         override fun onStateChanged(playing: Boolean) {
-            refreshNotification(force = true)
+            // setHardwareVolume/setHardwareMuted también disparan
+            // onStateChanged: mientras el usuario arrastra el slider, NO se
+            // reconstruye la notificación con force=true en cada tick (la
+            // clave no cambia; sólo evitaría parpadeos y trabajo inútil).
+            refreshNotification(force = !userVolumeRecentlyChanged())
         }
 
         override fun onPosition(positionMs: Long, durationMs: Long) {
@@ -305,16 +347,19 @@ class ToffPlaybackService : Service() {
             }
             ACTION_RESYNC_LIBRARY -> resyncLibrary()
             ACTION_VOL_DOWN -> {
+                markUserVolumeChange()
                 engine.adjustHardwareVolume(-5)
-                refreshNotification(force = true)
+                dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
             }
             ACTION_VOL_UP -> {
+                markUserVolumeChange()
                 engine.adjustHardwareVolume(5)
-                refreshNotification(force = true)
+                dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
             }
             ACTION_VOL_RESET -> {
+                markUserVolumeChange()
                 engine.setHardwareVolume(50)
-                refreshNotification(force = true)
+                dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
             }
         }
         return START_NOT_STICKY
@@ -609,9 +654,18 @@ class ToffPlaybackService : Service() {
                 } else {
                     mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(
+                    TAG,
+                    "setPlaybackTo${if (wantRemoteVolume) "Remote" else "Local"} falló " +
+                        "(BP=${engine.bitPerfectEnabled} usb=${engine.activeBackend?.mode})",
+                    t
+                )
             }
-        } else if (wantRemoteVolume) {
+        } else if (wantRemoteVolume && !userVolumeRecentlyChanged()) {
+            // El slider del sistema sólo se resincroniza aquí cuando el
+            // usuario NO está ajustando activamente: si lo estuviera, un
+            // valor potencialmente viejo pisaría su gesto a mitad del arrastre.
             dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
         }
     }

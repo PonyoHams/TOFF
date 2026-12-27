@@ -13,6 +13,9 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Salida USB audio DIRECTA (estilo UAPP) para DACs UAC1/UAC2 (p. ej. Moondrop
@@ -59,6 +62,12 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     @Volatile
     var volumePercent: Int = 100
 
+    /** true mientras el Feature Unit del DAC está muteado por hardware
+     *  ([setHardwareMuted], MediaSession ADJUST_MUTE/TOGGLE_MUTE). */
+    @Volatile
+    var hardwareMuted: Boolean = false
+        private set
+
     @Volatile
     var lastError: String? = null
         private set
@@ -95,6 +104,7 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private external fun nativeGetDetail(handle: Long): String
     private external fun nativeGetLastStartError(): String
     private external fun nativeSetVolume(handle: Long, percent: Float): Boolean
+    private external fun nativeSetMute(handle: Long, mute: Boolean): Boolean
     private external fun nativeStop(handle: Long)
     private external fun nativeFlush(handle: Long, seekGen: Long)
     private external fun nativeGetAltSetting(handle: Long): Int
@@ -760,15 +770,145 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         }
     }
 
-    /** Ajusta el volumen por hardware (Feature Unit). 100 = bit-perfect. */
+    // --- Volumen hardware: serialización + coalescing "latest wins" ---
+    //
+    // fu_set_volume() nativo ejecuta hasta 6 USBDEVFS_CONTROL síncronos
+    // (cada uno con timeout de 1 s): NUNCA debe correr en el hilo llamador
+    // (main thread del servicio / callback Binder del MediaSession). Todo
+    // pasa por [volumeExecutor] (hilo único dedicado, daemon): si llegan
+    // varios valores mientras hay una transferencia en curso, los
+    // intermedios se descartan y sólo se aplica el ÚLTIMO porcentaje
+    // solicitado. El estado @Volatile [volumePercent] conserva siempre el
+    // último valor pedido (open() lo reaplica al abrir la sesión).
+
+    // corePoolSize=0 + keepAlive 30 s: el hilo muerto se libera cuando no hay
+    // trabajo (el motor recrea UsbDirectBackend por pista: un core thread
+    // fijo por instancia sería una fuga de hilos).
+    private val volumeExecutor = ThreadPoolExecutor(
+        0, 1, 30L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(),
+        { r -> Thread(r, "ToffUsbVolume").apply { isDaemon = true } }
+    )
+    private val volumeLock = Any()
+
+    /** Último porcentaje encolado para el hardware (-1 = nada pendiente). */
+    @Volatile
+    private var volumePendingPercent: Int = -1
+
+    /** true mientras hay una tarea del worker encolada/ejecutándose: evita
+     *  encolar dos veces (protegida por [volumeLock]). */
+    private var volumeWorkerActive: Boolean = false
+
+    /** Worker del executor: drena [volumePendingPercent] aplicando sólo el
+     *  último valor (coalescing). Sale cuando no hay trabajo pendiente. */
+    private val volumeWorker = Runnable {
+        var lastSent = Int.MIN_VALUE
+        while (true) {
+            val target: Int = synchronized(volumeLock) {
+                if (volumePendingPercent == lastSent) {
+                    volumeWorkerActive = false
+                    // Re-comprobación bajo el MISMO lock: si setVolume()
+                    // encoló un valor nuevo entre soltar "active" y salir,
+                    // hay trabajo que hacer.
+                    if (volumePendingPercent == lastSent) {
+                        return@Runnable
+                    }
+                }
+                volumePendingPercent
+            }
+            applyVolumeToHardware(target)
+            lastSent = target
+        }
+    }
+
+    /** Ajusta el volumen por hardware (Feature Unit). 100 = bit-perfect.
+     *  NO bloquea: encola al executor dedicado con coalescing "latest wins". */
     fun setVolume(percent: Int) {
-        volumePercent = percent.coerceIn(0, 100)
+        val v = percent.coerceIn(0, 100)
+        volumePercent = v
+        val shouldStart: Boolean = synchronized(volumeLock) {
+            volumePendingPercent = v
+            if (volumeWorkerActive) {
+                false // el worker en curso recogerá este valor (latest wins)
+            } else {
+                volumeWorkerActive = true
+                true
+            }
+        }
+        if (shouldStart) volumeExecutor.execute(volumeWorker)
+    }
+
+    /** Ejecuta nativeSetVolume en el hilo del executor (nunca en el del
+     *  llamador). Un false o una excepción se registran en Log.w y en
+     *  [AudioOutputDiagnostics]: ya no se silencian. */
+    private fun applyVolumeToHardware(percent: Int) {
+        var ok = false
+        var threw: Throwable? = null
         synchronized(handleLock) {
             val h = handle
-            if (h != 0L) {
+            if (h == 0L) {
+                // Sesión no abierta (o ya cerrada): el valor queda en
+                // [volumePercent] y open() lo reaplica al abrir la sesión.
+                return
+            }
+            try {
+                ok = nativeSetVolume(h, percent / 100f)
+            } catch (t: Throwable) {
+                threw = t
+            }
+        }
+        if (threw != null) {
+            Log.w(TAG, "nativeSetVolume($percent%) lanzó excepción", threw)
+            AudioOutputDiagnostics.append(
+                "volumen HW ${percent}% excepción: ${threw!!.javaClass.simpleName}: ${threw!!.message}"
+            )
+            return
+        }
+        if (ok) return
+        // false: distinguir "DAC sin Feature Unit" (benigno: no hay volumen HW)
+        // de "FU presente pero ningún SET_CUR se aplicó" (error real que DEBE
+        // quedar visible en la telemetría).
+        val nd = try {
+            synchronized(handleLock) {
+                val h = handle
+                if (h != 0L) nativeGetDetail(h) else "—"
+            }
+        } catch (_: Throwable) {
+            "—"
+        }
+        val hasHwFu = Regex("\\bfpu=(\\d+)").find(nd)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { it > 0 } == true
+        Log.w(TAG, "nativeSetVolume($percent%) devolvió false (fpu=${if (hasHwFu) "sí" else "no"})")
+        if (hasHwFu || percent < 100) {
+            AudioOutputDiagnostics.append("volumen HW ${percent}% no aplicado: $nd")
+        }
+    }
+
+    /** Mute/unmute del Feature Unit (ADJUST_MUTE/UNMUTE/TOGGLE_MUTE del
+     *  MediaSession). También encola al executor dedicado (serializado con
+     *  el volumen) y registra el resultado en vez de silenciarlo. */
+    fun setHardwareMuted(muted: Boolean) {
+        hardwareMuted = muted
+        volumeExecutor.execute {
+            synchronized(handleLock) {
+                val h = handle
+                if (h == 0L) {
+                    // Sin sesión: no hay FU que mute. El estado queda en
+                    // [hardwareMuted]; open() no lo re-aplica (el motor
+                    // arranca muteado y nativeSetVolume lo despeja).
+                    Log.w(TAG, "setHardwareMuted($muted) sin sesión USB activa")
+                    return@synchronized
+                }
                 try {
-                    nativeSetVolume(h, volumePercent / 100f)
-                } catch (_: Throwable) {
+                    val ok = nativeSetMute(h, muted)
+                    if (!ok) {
+                        Log.w(TAG, "nativeSetMute($muted) devolvió false (¿sin Feature Unit?)")
+                        AudioOutputDiagnostics.append("mute HW $muted no aplicado")
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "nativeSetMute($muted) lanzó excepción", t)
+                    AudioOutputDiagnostics.append(
+                        "mute HW $muted excepción: ${t.javaClass.simpleName}: ${t.message}"
+                    )
                 }
             }
         }

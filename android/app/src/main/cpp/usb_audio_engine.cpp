@@ -50,6 +50,12 @@
 #define RT_CLASS_EP_IN 0xA2     /* device->host, class, endpoint */
 #define REQ_SET_CUR 0x01
 #define REQ_GET_CUR 0x01
+/* Rango REAL del control de volumen del Feature Unit (UAC 2.x / 1.0 §5.2.3):
+ * GET_MIN / GET_MAX / GET_RES sobre FU_MASTER_VOLUME, 2 bytes signed LE en
+ * 1/256 dB. Se leen UNA vez por sesión/DAC (fu_probe_range). */
+#define REQ_GET_MIN 0x82
+#define REQ_GET_MAX 0x83
+#define REQ_GET_RES 0x84
 #define CT_AUDIO 0x01  /* control selector: Audio Clock (Sample Freq) */
 #define CT_FEATURE 0x02 /* (reservado) */
 #define FU_MUTE_CONTROL 0x01 /* control selector: Feature Unit Mute */
@@ -131,6 +137,18 @@ struct Engine {
     int subslot;     /* bSubslotSize del alternate setting activo */
     int lastMuteOk;  /* transmisiones Mute=0 aceptadas por el FU (0..3) */
     int lastVolOk;   /* transmisiones Volume aceptadas por el FU (0..3) */
+
+    /* Rango REAL de FU_MASTER_VOLUME leído una vez por sesión (GET_MIN /
+     * GET_MAX / GET_RES; unidades de 1/256 dB, signed). fuRangeValid=0 =>
+     * fu_set_volume usa el fallback seguro histórico (-(100-p)*256/2,
+     * capped a 0 dB). fuMuteState: 0=desconocido, 1=muteado, 2=unmuteado;
+     * evita reenviar Mute=0 en cada tick cuando el FU ya está unmuteado. */
+    int fuRangeValid;
+    int fuMinDbX256;
+    int fuMaxDbX256;
+    int fuResDbX256;
+    int fuRangeCh;   /* canal (0..2) que respondió al GET_MIN/MAX/RES */
+    int fuMuteState;
 
     ToffFrameAccumulator acc;
     double framesPerUrbExact;
@@ -321,7 +339,8 @@ static int ctrl_transfer(Engine *e, int bRequestType, int bRequest, int wValue,
 
 /* Control transfer de LECTURA (device->host): GET_CUR / GET_RANGE. */
 static int ctrl_transfer_in(Engine *e, int bRequestType, int bRequest,
-                            int wValue, int wIndex, uint8_t *data, int len) {
+                            int wValue, int wIndex, uint8_t *data, int len,
+                            int timeoutMs = 1000) {
     struct usbdevfs_ctrltransfer ct;
     memset(&ct, 0, sizeof(ct));
     ct.bRequestType = (uint8_t)bRequestType;
@@ -329,7 +348,7 @@ static int ctrl_transfer_in(Engine *e, int bRequestType, int bRequest,
     ct.wValue = (uint16_t)wValue;
     ct.wIndex = (uint16_t)wIndex;
     ct.wLength = (uint16_t)len;
-    ct.timeout = 1000;
+    ct.timeout = (uint32_t)timeoutMs;
     ct.data = data;
     return ioctl(e->fd, USBDEVFS_CONTROL, &ct);
 }
@@ -430,9 +449,58 @@ static int fu_set_mute(Engine *e, bool mute) {
     for (int ch = 0; ch <= 2; ch++) {
         if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &val, 1) >= 0) ok++;
     }
+    /* Estado real del FU: fu_set_volume sólo reenvía Mute=0 cuando hace
+     * falta (paso de muteado/0% a >0%), no en cada tick. */
+    if (ok > 0) e->fuMuteState = mute ? 1 : 2;
     LOGI("fu_set_mute(FU=%d, mute=%d): ok=%d/3", e->featureUnitId,
          mute ? 1 : 0, ok);
     return ok > 0 ? 0 : -1;
+}
+
+/* Lee el rango REAL de FU_MASTER_VOLUME con GET_MIN / GET_MAX / GET_RES
+ * (UAC: 2 bytes signed LE en 1/256 dB). Se ejecuta UNA vez por
+ * sesión/DAC, preferando el canal Master (ch=0) con fallback a ch=1/ch=2
+ * (algunos FU sólo exponen Volume en canales, no en Master). Timeout corto
+ * (300 ms) por transferencia: un DAC que no responde no debe colgar el
+ * open(). Si ningún canal responde, fuRangeValid=0 y fu_set_volume cae al
+ * fallback seguro histórico. */
+static void fu_probe_range(Engine *e) {
+    e->fuRangeValid = 0;
+    e->fuRangeCh = -1;
+    if (!e || e->featureUnitId <= 0 || e->fd < 0) return;
+    int acIface = e->audioControlIface >= 0 ? e->audioControlIface : 0;
+    for (int ch = 0; ch <= 2; ch++) {
+        int wValue = (FU_MASTER_VOLUME << 8) | (ch & 0xFF);
+        int wIndex = ((e->featureUnitId & 0xFF) << 8) | (acIface & 0xFF);
+        uint8_t rawMin[2] = {0, 0};
+        uint8_t rawMax[2] = {0, 0};
+        uint8_t rawRes[2] = {0, 0};
+        int rmin = ctrl_transfer_in(e, RT_CLASS_IFACE_IN, REQ_GET_MIN,
+                                    wValue, wIndex, rawMin, 2, 300);
+        if (rmin < 2) continue;
+        int rmax = ctrl_transfer_in(e, RT_CLASS_IFACE_IN, REQ_GET_MAX,
+                                    wValue, wIndex, rawMax, 2, 300);
+        if (rmax < 2) continue;
+        int rres = ctrl_transfer_in(e, RT_CLASS_IFACE_IN, REQ_GET_RES,
+                                    wValue, wIndex, rawRes, 2, 300);
+        int mn = (int)(int16_t)(rawMin[0] | (rawMin[1] << 8));
+        int mx = (int)(int16_t)(rawMax[0] | (rawMax[1] << 8));
+        int rs = (rres >= 2) ? (int)(int16_t)(rawRes[0] | (rawRes[1] << 8)) : 0;
+        if (rs <= 0) rs = 256; /* sin GET_RES: asume pasos de 1 dB */
+        if (mx < mn) continue; /* rango inconsistente: probar el siguiente canal */
+        e->fuMinDbX256 = mn;
+        e->fuMaxDbX256 = mx;
+        e->fuResDbX256 = rs;
+        e->fuRangeCh = ch;
+        e->fuRangeValid = 1;
+        LOGI("fu_probe_range(FU=0x%02x ch=%d): min=%d max=%d res=%d (1/256dB) "
+             "= %.2f..%.2f dB, paso %.4f dB",
+             e->featureUnitId, ch, mn, mx, rs,
+             mn / 256.0, mx / 256.0, rs / 256.0);
+        return;
+    }
+    LOGI("fu_probe_range(FU=0x%02x): GET_MIN/MAX/RES sin soporte — fallback "
+         "seguro (-(100-p)*256/2, capped a 0 dB)", e->featureUnitId);
 }
 
 /* Deja la interfaz AudioStreaming en alternate setting 0 (idle, sin EP iso
@@ -457,10 +525,39 @@ static int fu_set_volume(Engine *e, int percent) {
     e->lastMuteOk = 0;
     e->lastVolOk = 0;
     if (e->featureUnitId <= 0) return -1;
-    /* 1) Volumen en 1/256 dB (0 = 0 dB = bit-perfect). 0% ~ -50 dB aprox.
-     *    Se aplica ANTES del unmute: si el DAC estaba muteado no suena un
-     *    instante al volumen anterior/máximo antes de atenuar. */
-    int db_x256 = (percent >= 100) ? 0 : (-(100 - percent)) * 256 / 2;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+
+    /* 1) Mapeo de percent (0..100) al rango REAL [min, max] del FU
+     *    (GET_MIN/GET_MAX/GET_RES, en 1/256 dB), alineado a res desde el
+     *    extremo de 0 dB, con 100% == 0 dB (o max si max <= 0; NUNCA se
+     *    supera 0 dB). Sin rango declarado, fallback seguro histórico:
+     *    -(100-p)*256/2 capped a 0 dB. */
+    int db_x256;
+    if (e->fuRangeValid) {
+        int maxV = e->fuMaxDbX256;
+        if (maxV > 0) maxV = 0; /* 100% = 0 dB (bit-perfect), nunca más allá */
+        int minV = e->fuMinDbX256;
+        if (minV > maxV) { int t = minV; minV = maxV; maxV = t; }
+        long range = (long)maxV - (long)minV;
+        long target = (long)minV + range * percent / 100;
+        int res = (e->fuResDbX256 > 0) ? e->fuResDbX256 : 1;
+        /* Alinear a res respecto de max (el extremo de 0 dB), con redondeo
+         * (no truncado): el paso real del hardware se respeta exactamente. */
+        long diff = (long)maxV - target;
+        long steps = (diff + res / 2) / res;
+        target = (long)maxV - steps * res;
+        if (target > (long)maxV) target = maxV;
+        if (target < (long)minV) target = minV;
+        db_x256 = (int)target;
+    } else {
+        db_x256 = (percent >= 100) ? 0 : (-(100 - percent)) * 256 / 2;
+        if (db_x256 > 0) db_x256 = 0;
+    }
+
+    /* Volumen en 1/256 dB. Se aplica ANTES del unmute: si el DAC estaba
+     * muteado no suena un instante al volumen anterior/máximo antes de
+     * atenuar. */
     uint8_t buf[2];
     buf[0] = (uint8_t)(db_x256 & 0xFF);
     buf[1] = (uint8_t)((db_x256 >> 8) & 0xFF);
@@ -468,20 +565,28 @@ static int fu_set_volume(Engine *e, int percent) {
     for (int ch = 0; ch <= 2; ch++) {
         if (fu_set_ctrl(e, FU_MASTER_VOLUME, ch, buf, 2) >= 0) volOk++;
     }
-    /* 2) Asegurar UNMUTE (Mute=0) al final: Master (Ch0) y Ch1/Ch2; se cuentan
-     *    los SET_CUR aceptados. */
-    uint8_t unmute = 0;
+    /* 2) UNMUTE sólo cuando corresponde: el FU arranca muteado
+     *    (nativeStart), así que el primer volumen >0% (o la salida de 0%)
+     *    lo unmutea; si ya está unmuteado (fuMuteState==2) NO se reenvía
+     *    Mute=0 en cada tick (ahorra 3 USBDEVFS_CONTROL por tick). */
     int muteOk = 0;
-    for (int ch = 0; ch <= 2; ch++) {
-        if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &unmute, 1) >= 0) muteOk++;
+    if (percent > 0 && e->fuMuteState != 2) {
+        uint8_t unmute = 0;
+        for (int ch = 0; ch <= 2; ch++) {
+            if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &unmute, 1) >= 0) muteOk++;
+        }
+        e->lastMuteOk = muteOk;
+        if (muteOk > 0) e->fuMuteState = 2;
     }
-    e->lastMuteOk = muteOk;
     e->lastVolOk = volOk;
-    LOGI("fu_set_volume(FU=%d, %d%%): volOk=%d muteOk=%d db_x256=%d",
-         e->featureUnitId, percent, volOk, muteOk, db_x256);
+    LOGI("fu_set_volume(FU=%d, %d%%): volOk=%d muteOk=%d db_x256=%d "
+         "rngValid=%d rngCh=%d min=%d max=%d res=%d muteState=%d",
+         e->featureUnitId, percent, volOk, e->lastMuteOk, db_x256,
+         e->fuRangeValid, e->fuRangeCh, e->fuMinDbX256, e->fuMaxDbX256,
+         e->fuResDbX256, e->fuMuteState);
     /* Ningún control aceptado => el DAC no tiene FU aplicable o está inaccesible:
      * devolver error para que Kotlin no lo dé por aplicado en silencio. */
-    return (muteOk > 0 || volOk > 0) ? 0 : -1;
+    return (e->lastVolOk > 0 || e->lastMuteOk > 0) ? 0 : -1;
 }
 
 /* ---- Hilo isócrono ---- */
@@ -1004,6 +1109,12 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     /* Fija la frecuencia (best-effort) */
     set_sample_rate(e, sampleRate);
 
+    /* Lee UNA vez por sesión el rango real del Feature Unit (GET_MIN/MAX/RES)
+     * para que fu_set_volume mapee % -> [min, max] alineado a res (100% =
+     * 0 dB). Best-effort: sin soporte, fallback seguro dentro de
+     * fu_set_volume. Timeout corto (300 ms) para no colgar el open(). */
+    fu_probe_range(e);
+
     /* Estabilización del reloj/altsetting (20-30 ms) antes de enviar audio. */
     usleep(25000);
 
@@ -1133,7 +1244,8 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetDetail(JNIEnv *env, jobje
              "UAC%d %s @ %dHz %dbit/%dch subslot=%d mp=%d bi=%d %s %s alt=%d EP=0x%02x fb=%d "
              "asIface=%d acIface=%d cs=%d fpu=%d muteOk=%d volOk=%d | errSetIf=%d errSetRate=%d "
              "errGetRate=%d getRate=%dHz errUrb=%d | frames=%ld underruns=%ld urbErr=%ld "
-             "fpuMin=%d fpuMax=%d urbSubmitted=%d/%d sub=%ld reap=%ld ringFill=%u run=%d",
+             "fpuMin=%d fpuMax=%d urbSubmitted=%d/%d sub=%ld reap=%ld ringFill=%u run=%d "
+             "rngV=%d rng=%d..%d res=%d rngCh=%d muteSt=%d",
              e->isUac2 ? 2 : 1, fmtName, e->sampleRate, e->sampleBytes * 8, e->channels,
              e->subslot, e->maxPacketSize, e->bInterval,
              e->isHighSpeed ? "HS" : "FS", e->isAsync ? "async" : "sync/adapt",
@@ -1146,7 +1258,9 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetDetail(JNIEnv *env, jobje
              e->fpuMinSent, e->fpuMaxSent,
              atomic_load(&e->urbActive), e->numUrbs,
              (long)atomic_load(&e->submitted),
-             (long)atomic_load(&e->reaped), ringFill, atomic_load(&e->running));
+             (long)atomic_load(&e->reaped), ringFill, atomic_load(&e->running),
+             e->fuRangeValid, e->fuMinDbX256, e->fuMaxDbX256, e->fuResDbX256,
+             e->fuRangeCh, e->fuMuteState);
     return env->NewStringUTF(buf);
 }
 JNIEXPORT jstring JNICALL
@@ -1172,6 +1286,21 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeSetVolume(JNIEnv *env, jobje
      * el primer audio tras abrir/reconfigurar entra con fade-in, sin click. */
     if (atomic_load(&e->running)) atomic_store(&e->gainTargetQ16, 256);
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+/* Mute/unmute EXPLÍCITO del Feature Unit (MediaSession ADJUST_MUTE /
+ * ADJUST_UNMUTE / ADJUST_TOGGLE_MUTE). fu_set_mute actualiza fuMuteState,
+ * de modo que el siguiente fu_set_volume >0% no reenvía Mute=0 redundante. */
+JNIEXPORT jboolean JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeSetMute(JNIEnv *env, jobject, jlong handle, jboolean mute) {
+    (void)env; Engine *e = (Engine *)(intptr_t)handle;
+    if (!e) return JNI_FALSE;
+    int r = fu_set_mute(e, mute != JNI_FALSE);
+    /* Al unmutear con el stream corriendo, garantiza el fade-in de software. */
+    if (r == 0 && !mute && atomic_load(&e->running)) {
+        atomic_store(&e->gainTargetQ16, 256);
+    }
+    return r == 0 ? JNI_TRUE : JNI_FALSE;
 }
 JNIEXPORT void JNICALL
 Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeFlush(
