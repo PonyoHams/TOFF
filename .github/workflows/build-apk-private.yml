@@ -5,13 +5,12 @@ on:
     branches:
       - main
       - test/v1.1-preview
-    tags:
-      - 'v*'
   workflow_dispatch:
 
-# contents: write permite crear el GitHub Release cuando el push es un tag v*.
+# Solo lectura: este workflow NO crea tags v* ni GitHub Releases (el artifact
+# privado TOFF-v1.1-preview es la única salida; nada público).
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -42,11 +41,52 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      # Firma persistente (dirty update sin desinstalar): decodifica el
+      # keystore desde GitHub Secrets a un archivo TEMPORAL FUERA del repo
+      # ($RUNNER_TEMP se borra al finalizar el runner). Si el secret no está
+      # definido, ANDROID_KEYSTORE_PATH queda vacío y build.gradle.kts cae al
+      # debug keystore por defecto (build local). El keystore NUNCA se copia
+      # al workspace ni se commitea.
+      - name: Decode persistent signing keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/toff-signing.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/toff-signing.jks" >> "$GITHUB_ENV"
+            echo "Keystore de firma persistente decodificado a \$RUNNER_TEMP (fuera del repo)."
+          else
+            echo "ANDROID_KEYSTORE_B64 no definido: se usará el debug keystore por defecto."
+          fi
+
       - name: Generate Gradle Wrapper & Build Debug APK
         working-directory: android
+        env:
+          # Las 4 variables que lee android/app/build.gradle.kts (signingConfigs
+          # persistentDebug). Vacías si los secrets no existen => fallback debug.
+          ANDROID_KEYSTORE_PATH: ${{ env.ANDROID_KEYSTORE_PATH }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           gradle wrapper --gradle-version 8.7
           ./gradlew assembleDebug --no-daemon
+
+      # Confirma en el log que TODAS las builds salen con la MISMA firma
+      # (compara el fingerprint SHA-256 entre ejecuciones).
+      - name: Print APK signing fingerprint (SHA-256)
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f 2>/dev/null | sort | tail -1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner no encontrado (¿build-tools instalados?)" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$APK"
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/toff-signing.jks"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -54,16 +94,3 @@ jobs:
           name: TOFF-v1.1-preview
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
-
-      # Solo en tags v*: renombra el APK y publica el GitHub Release con él.
-      - name: Rename APK for Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk "TOFF-${GITHUB_REF_NAME}.apk"
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: TOFF-${{ github.ref_name }}.apk
-          name: TOFF ${{ github.ref_name }}
-          generate_release_notes: true
