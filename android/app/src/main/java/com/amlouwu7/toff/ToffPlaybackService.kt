@@ -108,8 +108,12 @@ class ToffPlaybackService : Service() {
      * (MediaSession) al volumen hardware del DAC cuando [BP] está ON y la
      * salida es USB Direct — respaldo sin necesidad de overlay flotante.
      * Se adjunta/retira en updateMediaSession según el modo activo.
+     *
+     * El tipo va EXPLÍCITO: los métodos del objeto se autorreferencian
+     * (dacVolumeProvider.setCurrentVolume) y sin tipo declarado el
+     * type-checker de Kotlin entra en recursión al inferir la propiedad.
      */
-    private val dacVolumeProvider = object : VolumeProviderCompat(
+    private val dacVolumeProvider: VolumeProviderCompat = object : VolumeProviderCompat(
         VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE,
         100,
         100

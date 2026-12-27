@@ -3281,7 +3281,9 @@ class MainActivity : AppCompatActivity() {
         val warmBottom = ColorUtils.blendARGB(p.primary, Color.BLACK, 0.72f)
         val gd = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            orientation = GradientDrawable.TOP_BOTTOM
+            // La orientación es un enum anidado (no una constante int):
+            // GradientDrawable.Orientation.TOP_BOTTOM.
+            orientation = GradientDrawable.Orientation.TOP_BOTTOM
             colors = intArrayOf(Color.BLACK, warmTop, warmBottom, Color.BLACK)
         }
         pocketOverlay.background = gd
