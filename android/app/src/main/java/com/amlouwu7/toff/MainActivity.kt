@@ -34,6 +34,7 @@ import android.graphics.drawable.LayerDrawable
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -42,7 +43,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.Settings
 import android.text.Editable
 import android.text.Spannable
 import android.text.SpannableStringBuilder
@@ -64,7 +64,6 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -83,7 +82,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputDiagnostics
-import com.amlouwu7.toff.audio.BitPerfectVolumeOverlay
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.UsbDirectBackend
@@ -237,10 +235,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPocketBp: TextView
     private var isSeekingPocket = false
 
-    // --- Barra de volumen BP in-app (fallback sin permiso de superposición) ---
-    private var inAppVolBar: View? = null
-    private var inAppVolBarHide: Runnable? = null
-
     private val trackAdapter = TrackAdapter()
     private val upcomingAdapter = UpcomingAdapter()
 
@@ -269,6 +263,25 @@ class MainActivity : AppCompatActivity() {
                     return 0
                 }
                 return super.getMovementFlags(recyclerView, viewHolder)
+            }
+
+            override fun canDropOver(
+                recyclerView: RecyclerView,
+                current: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean {
+                // Nunca soltar encima de la pista actual (queueIndex ==
+                // currentIndex): evita crashes y órdenes imposibles en el
+                // motor al reordenar la cola.
+                val targetPos = target.bindingAdapterPosition
+                val targetItem = upcomingAdapter.items.getOrNull(targetPos)
+                val currentQueueIndex = service?.playbackEngine()?.currentIndex
+                if (targetItem != null && currentQueueIndex != null &&
+                    targetItem.queueIndex == currentQueueIndex
+                ) {
+                    return false
+                }
+                return super.canDropOver(recyclerView, current, target)
             }
 
             override fun onMove(
@@ -308,7 +321,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                updateUpcomingIfVisible()
+                // Diferido: notifyDataSetChanged() síncrono durante el swipe
+                // revienta el RecyclerView (llamada dentro de layout/scroll).
+                listUpcoming.post { updateUpcomingIfVisible() }
             }
 
             override fun onChildDraw(
@@ -372,9 +387,11 @@ class MainActivity : AppCompatActivity() {
                     if (eng != null && !eng.moveUpcomingDisplayTo(from, to)) {
                         showBatchLine("No se puede mover ahí", 2000L)
                     }
+                    // Recarga el orden real del motor (confirma o revierte el
+                    // visual). Sólo tras drag: tras un swipe ya lo programó
+                    // onSwiped() y no debe duplicarse aquí.
+                    listUpcoming.post { updateUpcomingIfVisible() }
                 }
-                // Recarga el orden real del motor (confirma o revierte el visual).
-                updateUpcomingIfVisible()
             }
         })
     }
@@ -661,6 +678,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_toff_native)
 
+        // Las teclas físicas de volumen siempre pasan por el panel nativo de
+        // sonido de Android; con MediaSession en setPlaybackToRemote el
+        // sistema redirige automáticamente al slider remoto de la sesión.
+        volumeControlStream = AudioManager.STREAM_MUSIC
+
         lyricsManager = LyricsManager(this)
         // Singleton compartido con ToffPlaybackService: una sola caché LRU
         // de Bitmaps en RAM (antes cada componente duplicaba los bitmaps).
@@ -803,21 +825,12 @@ class MainActivity : AppCompatActivity() {
             service?.playbackEngine()?.adjustHardwareVolume(5)
             refreshStatus()
         }
-        // Tocar el %/dB con [BP] ON → barra de volumen BP (u overlay opcional
-        // si falta el permiso de superposición) + control fino del DAC.
+        // Tocar el %/dB con [BP] ON → control fino del DAC (el volumen físico
+        // lo gestiona siempre el panel nativo de sonido de Android).
         tvVolume.setOnClickListener {
             val eng = service?.playbackEngine()
             if (eng != null && eng.bitPerfectEnabled) {
-                if (BitPerfectVolumeOverlay.canDrawOverlays(this)) {
-                    showFineVolumeDialog()
-                } else {
-                    Toast.makeText(
-                        this,
-                        "Permite «Superposición» para la barra de volumen BP",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    requestOverlayPermission()
-                }
+                showFineVolumeDialog()
             }
         }
         btnShuffle.setOnClickListener {
@@ -1082,11 +1095,6 @@ class MainActivity : AppCompatActivity() {
         disarmSleepTrackEnd()
         coverLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
         batchHideRunnable?.let { mainHandler.removeCallbacks(it) }
-        // Barra de volumen BP in-app y overlay flotante (si hubiera).
-        inAppVolBarHide?.let { mainHandler.removeCallbacks(it) }
-        inAppVolBar = null
-        inAppVolBarHide = null
-        BitPerfectVolumeOverlay.hide()
         super.onDestroy()
     }
 
@@ -1103,32 +1111,15 @@ class MainActivity : AppCompatActivity() {
             }
             return true
         }
-        // [BP] ON: las teclas de volumen controlan el hardware del DAC
-        // (sin super: la barra del sistema no debe pisar al DAC) y muestran
-        // la barra flotante OLED con % y dB (auto-oculta a los 2.2 s).
-        val eng = svc?.playbackEngine()
-        if (eng != null && eng.bitPerfectEnabled &&
-            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
-        ) {
-            if (event == null || event.action == KeyEvent.ACTION_DOWN) {
-                eng.adjustHardwareVolume(if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5 else -5)
-                showBpVolumeBar(eng.hardwareVolumePercent)
-                refreshStatus()
-            }
-            return true
-        }
+        // KEYCODE_VOLUME_UP/DOWN NO se interceptan: Android gestiona siempre
+        // las teclas físicas y muestra su panel nativo de sonido (dentro y
+        // fuera de la app); con [BP] ON el MediaSession lo enruta al slider
+        // remoto del DAC vía VolumeProviderCompat.
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (service != null && isMediaControlKey(keyCode)) {
-            return true
-        }
-        // Consume el UP de las teclas de volumen interceptadas con [BP] ON.
-        val eng = service?.playbackEngine()
-        if (eng != null && eng.bitPerfectEnabled &&
-            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
-        ) {
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -1163,8 +1154,7 @@ class MainActivity : AppCompatActivity() {
             "Animación de color",
             "Crossfade",
             "ReplayGain (sólo [BP] OFF)",
-            "Temporizador [Zzz]",
-            "Barra volumen BP (flotante)"
+            "Temporizador [Zzz]"
         )
         showOledDialog(
             oledDialogBuilder()
@@ -1183,7 +1173,6 @@ class MainActivity : AppCompatActivity() {
                         9 -> showCrossfadeDialog()
                         10 -> showReplayGainDialog()
                         11 -> showSleepTimerDialog()
-                        12 -> onBpVolumeBarClicked()
                     }
                 }
                 .setNegativeButton("Cerrar", null)
@@ -1261,125 +1250,6 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             refreshStatus()
         }
-    }
-
-    // ================= Barra de volumen BP (flotante) =================
-
-    /**
-     * Pide el permiso opcional «Superposición» (SYSTEM_ALERT_WINDOW) para la
-     * barra de volumen BP fuera de la app. No se fuerza nunca al inicio.
-     */
-    private fun requestOverlayPermission() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        try {
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-            )
-        } catch (_: Throwable) {
-            Toast.makeText(
-                this, "No se pudo abrir los ajustes de superposición",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
-    /**
-     * Menú ≡ → "Barra volumen BP (flotante)": con [BP] ON y permiso de
-     * superposición concedido, muestra la barra vertical lateral (auto-oculta
-     * a los 2.5 s); si falta el permiso, lo pide.
-     */
-    private fun onBpVolumeBarClicked() {
-        val eng = service?.playbackEngine()
-        if (eng == null || !eng.bitPerfectEnabled) {
-            showBatchLine("La barra BP requiere [BP] ON", 2500L)
-            return
-        }
-        if (!BitPerfectVolumeOverlay.canDrawOverlays(this)) {
-            Toast.makeText(
-                this,
-                "Concede «Superposición» para la barra BP fuera de la app",
-                Toast.LENGTH_LONG
-            ).show()
-            requestOverlayPermission()
-            return
-        }
-        BitPerfectVolumeOverlay.show(
-            context = applicationContext,
-            initialPercent = eng.hardwareVolumePercent,
-            accentColor = currentPalette.primary,
-            durationMs = 2500L
-        ) { pct ->
-            service?.playbackEngine()?.setHardwareVolume(pct)
-        }
-    }
-
-    /**
-     * Barra flotante al pulsar las teclas de volumen con [BP] ON: usa el
-     * overlay SYSTEM_ALERT_WINDOW si hay permiso (auto-oculta a los 2.2 s) y
-     * si no, un fallback in-app equivalente.
-     */
-    private fun showBpVolumeBar(percent: Int) {
-        if (BitPerfectVolumeOverlay.canDrawOverlays(this)) {
-            BitPerfectVolumeOverlay.show(
-                context = applicationContext,
-                initialPercent = percent,
-                accentColor = currentPalette.primary,
-                durationMs = 2200L
-            ) { pct ->
-                service?.playbackEngine()?.setHardwareVolume(pct)
-            }
-        } else {
-            showInAppVolumeBar(percent)
-        }
-    }
-
-    /** Fallback in-app de la barra BP (sin permiso de superposición). */
-    private fun showInAppVolumeBar(percent: Int) {
-        val content = findViewById<ViewGroup>(android.R.id.content) ?: return
-        inAppVolBarHide?.let { mainHandler.removeCallbacks(it) }
-        inAppVolBar?.let { content.removeView(it) }
-        val v = percent.coerceIn(0, 100)
-        val db = if (v >= 100) {
-            "0.0 dB"
-        } else {
-            String.format("%.1f dB", 20.0 * kotlin.math.log10(v.coerceAtLeast(1) / 100.0))
-        }
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpInt(12f), dpInt(6f), dpInt(12f), dpInt(6f))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpPx(10f)
-                setColor(0xF2000000.toInt())
-                setStroke(dpInt(1f), currentPalette.primary)
-            }
-            addView(
-                TextView(this@MainActivity).apply {
-                    text = "Vol: $v% · $db"
-                    typeface = Typeface.MONOSPACE
-                    setTextSize(11f)
-                    setTextColor(currentPalette.primary)
-                }
-            )
-        }
-        val lp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        )
-        lp.bottomMargin = dpInt(56f)
-        content.addView(bar, lp)
-        inAppVolBar = bar
-        val r = Runnable {
-            content.removeView(bar)
-            if (inAppVolBar === bar) inAppVolBar = null
-        }
-        inAppVolBarHide = r
-        mainHandler.postDelayed(r, 2200L)
     }
 
     /**
@@ -3377,15 +3247,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUpcoming(eng: PlaybackEngine) {
         val items = eng.getUpcomingQueue()
-        upcomingAdapter.items = items
-        upcomingAdapter.notifyDataSetChanged()
-        tvUpcomingHeader.text = "SIGUIENTES (${items.size}) | ≡ arrastra · swipe L/R"
-        listUpcoming.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
-        tvUpcomingEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-        tvUpcomingEmpty.text = if (eng.loopMode == PlaybackEngine.LoopMode.OFF) {
-            "Fin de playlist (activa [Lop] para bucle)"
+        val applyUi = {
+            upcomingAdapter.items = items
+            upcomingAdapter.notifyDataSetChanged()
+            tvUpcomingHeader.text = "SIGUIENTES (${items.size}) | ≡ arrastra · swipe L/R"
+            listUpcoming.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+            tvUpcomingEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+            tvUpcomingEmpty.text = if (eng.loopMode == PlaybackEngine.LoopMode.OFF) {
+                "Fin de playlist (activa [Lop] para bucle)"
+            } else {
+                "Fin de playlist"
+            }
+        }
+        // notifyDataSetChanged() dentro de layout/scroll lanza
+        // IllegalStateException: se difiere al siguiente bucle del RecyclerView.
+        if (listUpcoming.isComputingLayout) {
+            listUpcoming.post { applyUi() }
         } else {
-            "Fin de playlist"
+            applyUi()
         }
     }
 
@@ -3605,9 +3484,9 @@ class MainActivity : AppCompatActivity() {
         bottom: Float,
         label: String
     ) {
-        if (swipeLabelPaint.textSize <= 0f) {
-            swipeLabelPaint.textSize = 11f * resources.displayMetrics.density
-        }
+        // Tamaño fijo siempre (el default 0 del Paint hacía "Quitar"/
+        // "Siguiente" ilegibles en algunos dispositivos).
+        swipeLabelPaint.textSize = 11f * resources.displayMetrics.density
         val cy = (top + bottom) / 2f - (swipeLabelPaint.descent() + swipeLabelPaint.ascent()) / 2f
         c.drawText(label, (areaLeft + areaRight) / 2f, cy, swipeLabelPaint)
     }

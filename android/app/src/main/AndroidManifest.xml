@@ -13,10 +13,6 @@
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <!-- Requerido por AudioManager.setPreferredMixerAttributes (Android 14+). -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <!-- Barra de volumen BP flotante fuera de la app (BitPerfectVolumeOverlay).
-         Permiso OPCIONAL: nunca se fuerza al inicio; se pide desde el menú ≡
-         o al tocar el badge de volumen [BP] (Settings.canDrawOverlays). -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- DAC USB (Moondrop FreeDSP y otros UAC); sin privilegios root. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 

@@ -30,7 +30,6 @@ import androidx.core.content.ContextCompat
 import androidx.media.VolumeProviderCompat
 import androidx.media.session.MediaButtonReceiver
 import com.amlouwu7.toff.audio.AudioOutputBackend
-import com.amlouwu7.toff.audio.BitPerfectVolumeOverlay
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.engine.PlaybackEngine
@@ -65,9 +64,6 @@ class ToffPlaybackService : Service() {
         const val ACTION_VOL_UP = "com.amlouwu7.toff.action.VOL_UP"
         const val ACTION_VOL_RESET = "com.amlouwu7.toff.action.VOL_RESET"
 
-        /** Muestra la barra de volumen BP flotante (SYSTEM_ALERT_WINDOW). */
-        const val ACTION_SHOW_BP_VOLUME = "com.amlouwu7.toff.action.SHOW_BP_VOLUME"
-
         private const val TAG = "ToffPlaybackService"
         private const val MEDIA_KEY_DEBOUNCE_MS = 250L
         private const val CUSTOM_ACTION_SHUFFLE = "com.amlouwu7.toff.custom.SHUFFLE"
@@ -75,9 +71,7 @@ class ToffPlaybackService : Service() {
     }
 
     private val channelId = "toff_playback"
-    private val volumeChannelId = "toff_dac_volume"
     private val notifId = 1301
-    private val notifVolId = 1302
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var engine: PlaybackEngine
@@ -104,16 +98,20 @@ class ToffPlaybackService : Service() {
     private var lastMediaKeyAt = 0L
 
     /**
-     * VolumeProviderCompat que enruta el control de volumen del sistema
+     * VolumeProviderCompat que enruta el panel nativo de volumen de Android
      * (MediaSession) al volumen hardware del DAC cuando [BP] está ON y la
-     * salida es USB Direct — respaldo sin necesidad de overlay flotante.
-     * Se adjunta/retira en updateMediaSession según el modo activo.
+     * salida es USB Direct. Se adjunta/retira en updateMediaSession según el
+     * modo activo.
      *
      * OJO: dentro del objeto NO se referencia la propiedad
      * dacVolumeProvider (estaría "must be initialized" al evaluarse su
      * propio initializer): el setCurrentVolume se invoca SIN calificar,
      * resuelto contra el propio objeto (método final heredado de
      * VolumeProviderCompat).
+     *
+     * NO se llama refreshNotification(force = true) por cada tick de
+     * volumen: reconstruiría el MediaStyle completo y provocaría parpadeos;
+     * setCurrentVolume(...) basta para sincronizar el slider del sistema.
      */
     private val dacVolumeProvider: VolumeProviderCompat = object : VolumeProviderCompat(
         VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE,
@@ -123,16 +121,12 @@ class ToffPlaybackService : Service() {
         override fun onSetVolumeTo(volume: Int) {
             engine.setHardwareVolume(volume)
             setCurrentVolume(engine.hardwareVolumePercent)
-            refreshNotification(force = true)
-            refreshVolumeNotification()
         }
 
         override fun onAdjustVolume(direction: Int) {
             if (direction == AudioManager.ADJUST_SAME) return
             engine.adjustHardwareVolume(if (direction > 0) 5 else -5)
             setCurrentVolume(engine.hardwareVolumePercent)
-            refreshNotification(force = true)
-            refreshVolumeNotification()
         }
     }
 
@@ -145,12 +139,10 @@ class ToffPlaybackService : Service() {
             cachedArt = null
             loadArtAsync(track)
             refreshNotification(force = true)
-            refreshVolumeNotification()
         }
 
         override fun onStateChanged(playing: Boolean) {
             refreshNotification(force = true)
-            refreshVolumeNotification()
         }
 
         override fun onPosition(positionMs: Long, durationMs: Long) {
@@ -251,7 +243,6 @@ class ToffPlaybackService : Service() {
                         CUSTOM_ACTION_BP -> {
                             engine.toggleBitPerfect()
                             refreshNotification(force = true)
-                            refreshVolumeNotification()
                         }
                         else -> super.onCustomAction(action, extras)
                     }
@@ -265,7 +256,6 @@ class ToffPlaybackService : Service() {
         }
 
         createChannel()
-        createVolumeChannel()
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else 0
@@ -275,7 +265,6 @@ class ToffPlaybackService : Service() {
             buildNotification("TOFF", "Motor de reproducción nativo", "", "stop", null),
             fgType
         )
-        refreshVolumeNotification()
         Thread({ resyncLibrary() }, "ToffLibraryScan").start()
     }
 
@@ -309,10 +298,6 @@ class ToffPlaybackService : Service() {
             ACTION_TOGGLE_BP -> {
                 engine.toggleBitPerfect()
                 refreshNotification(force = true)
-                refreshVolumeNotification()
-            }
-            ACTION_SHOW_BP_VOLUME -> {
-                if (engine.bitPerfectEnabled) showBpVolumeOverlay()
             }
             ACTION_STOP -> {
                 engine.stopPlayback()
@@ -322,17 +307,14 @@ class ToffPlaybackService : Service() {
             ACTION_VOL_DOWN -> {
                 engine.adjustHardwareVolume(-5)
                 refreshNotification(force = true)
-                refreshVolumeNotification()
             }
             ACTION_VOL_UP -> {
                 engine.adjustHardwareVolume(5)
                 refreshNotification(force = true)
-                refreshVolumeNotification()
             }
             ACTION_VOL_RESET -> {
                 engine.setHardwareVolume(50)
                 refreshNotification(force = true)
-                refreshVolumeNotification()
             }
         }
         return START_NOT_STICKY
@@ -442,18 +424,6 @@ class ToffPlaybackService : Service() {
             "TOFF Reproducción Bit-Perfect",
             NotificationManager.IMPORTANCE_LOW
         ).apply { setShowBadge(false) }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
-    }
-
-    private fun createVolumeChannel() {
-        val ch = NotificationChannel(
-            volumeChannelId,
-            "TOFF Volumen del DAC",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            setShowBadge(false)
-            description = "Controles rápidos de volumen hardware (0-100 %, 100 % = 0 dB)"
-        }
         getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
     }
 
@@ -625,9 +595,9 @@ class ToffPlaybackService : Service() {
                 .build()
         )
 
-        // [BP] + USB Direct: el control de volumen del sistema enruta al
-        // hardware del DAC (respaldo sin overlay). En cualquier otro modo
-        // vuelve al stream local del sistema.
+        // [BP] + USB Direct: el panel nativo de volumen de Android enruta al
+        // hardware del DAC (slider remoto de la sesión). En cualquier otro
+        // modo vuelve al stream local del sistema.
         val wantRemoteVolume = engine.bitPerfectEnabled &&
             engine.activeBackend?.mode == OutputMode.USB_BIT_PERFECT
         if (wantRemoteVolume != volumeProviderAttached) {
@@ -643,27 +613,6 @@ class ToffPlaybackService : Service() {
             }
         } else if (wantRemoteVolume) {
             dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
-        }
-    }
-
-    /**
-     * Barra de volumen BP flotante (SYSTEM_ALERT_WINDOW) invocada desde la
-     * notificación de volumen ("Barra BP") o cualquier acción rápida: slider
-     * vertical lateral derecho estilo OLED con auto-oculto a los 2.5 s.
-     */
-    private fun showBpVolumeOverlay() {
-        if (!BitPerfectVolumeOverlay.canDrawOverlays(this)) return
-        val accent = cachedArt?.let { AccentPalette.fromBitmap(it).primary }
-            ?: AccentPalette.DEFAULT.primary
-        BitPerfectVolumeOverlay.show(
-            context = applicationContext,
-            initialPercent = engine.hardwareVolumePercent,
-            accentColor = accent,
-            durationMs = 2500L
-        ) { pct ->
-            engine.setHardwareVolume(pct)
-            refreshNotification(force = true)
-            refreshVolumeNotification()
         }
     }
 
@@ -749,50 +698,6 @@ class ToffPlaybackService : Service() {
         }
     }
 
-    /** Acción de volumen vía ToffActionReceiver (broadcast), como pide no-root. */
-    private fun actionReceiverIntent(action: String, req: Int): PendingIntent =
-        PendingIntent.getBroadcast(
-            this,
-            req,
-            Intent(this, ToffActionReceiver::class.java).setAction(action),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-    /**
-     * Notificación secundaria de volumen hardware del DAC (Vol -, 50 %, Vol +).
-     * 100 % = 0 dB bit-perfect; los pasos son de 5 % y llaman a
-     * UsbDirectBackend.setVolume() a través de PlaybackEngine.
-     */
-    private fun refreshVolumeNotification() {
-        val vol = engine.hardwareVolumePercent
-        val openIntent = PendingIntent.getActivity(
-            this,
-            1,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val n = NotificationCompat.Builder(this, volumeChannelId)
-            .setSmallIcon(R.drawable.ic_toff_notif)
-            .setContentTitle("Volumen DAC: $vol%")
-            .setContentText(
-                if (vol == 100) "Bit-Perfect hardware • 100% = 0 dB"
-                else "Control hardware DAC • pasos de 5% (100% = 0 dB)"
-            )
-            .setContentIntent(openIntent)
-            .setOnlyAlertOnce(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(0, "Vol -", actionReceiverIntent("VOL_DOWN", 11))
-            .addAction(0, "50%", actionReceiverIntent("VOL_RESET", 12))
-            .addAction(0, "Vol +", actionReceiverIntent("VOL_UP", 13))
-            // Barra de volumen BP flotante sobre otras apps (requiere el
-            // permiso opcional SYSTEM_ALERT_WINDOW).
-            .addAction(0, "Barra BP", actionServiceIntent(ACTION_SHOW_BP_VOLUME, 14))
-            .build()
-        getSystemService(NotificationManager::class.java).notify(notifVolId, n)
-    }
-
     private fun loadArtAsync(track: Track, force: Boolean = false) {
         if (force) cachedArt = null
         coverManager.load(track, force = force) { t, bmp ->
@@ -816,14 +721,9 @@ class ToffPlaybackService : Service() {
     override fun onDestroy() {
         engine.removeListener(engineListener)
         engine.release()
-        BitPerfectVolumeOverlay.hide()
         if (::mediaSession.isInitialized) {
             mediaSession.isActive = false
             mediaSession.release()
-        }
-        try {
-            getSystemService(NotificationManager::class.java).cancel(notifVolId)
-        } catch (_: Throwable) {
         }
         wakeLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()

@@ -1226,7 +1226,10 @@ class PlaybackEngine(private val context: Context) {
             out.add(UpcomingItem(tracks[i], "SIG", i))
         }
         if (loopMode != LoopMode.OFF) {
-            for (i in 0..cur) {
+            // 0 until cur (NO 0..cur): la pista actual ya suena y no debe
+            // reaparecer etiquetada [LOOP] como si fuera la siguiente
+            // (etiqueta duplicada en la cola [Sig]).
+            for (i in 0 until cur) {
                 out.add(UpcomingItem(tracks[i], "LOOP", i))
             }
         }
