@@ -109,9 +109,11 @@ class ToffPlaybackService : Service() {
      * salida es USB Direct — respaldo sin necesidad de overlay flotante.
      * Se adjunta/retira en updateMediaSession según el modo activo.
      *
-     * El tipo va EXPLÍCITO: los métodos del objeto se autorreferencian
-     * (dacVolumeProvider.setCurrentVolume) y sin tipo declarado el
-     * type-checker de Kotlin entra en recursión al inferir la propiedad.
+     * OJO: dentro del objeto NO se referencia la propiedad
+     * dacVolumeProvider (estaría "must be initialized" al evaluarse su
+     * propio initializer): el setCurrentVolume se invoca SIN calificar,
+     * resuelto contra el propio objeto (método final heredado de
+     * VolumeProviderCompat).
      */
     private val dacVolumeProvider: VolumeProviderCompat = object : VolumeProviderCompat(
         VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE,
@@ -120,7 +122,7 @@ class ToffPlaybackService : Service() {
     ) {
         override fun onSetVolumeTo(volume: Int) {
             engine.setHardwareVolume(volume)
-            dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
+            setCurrentVolume(engine.hardwareVolumePercent)
             refreshNotification(force = true)
             refreshVolumeNotification()
         }
@@ -128,7 +130,7 @@ class ToffPlaybackService : Service() {
         override fun onAdjustVolume(direction: Int) {
             if (direction == AudioManager.ADJUST_SAME) return
             engine.adjustHardwareVolume(if (direction > 0) 5 else -5)
-            dacVolumeProvider.setCurrentVolume(engine.hardwareVolumePercent)
+            setCurrentVolume(engine.hardwareVolumePercent)
             refreshNotification(force = true)
             refreshVolumeNotification()
         }
