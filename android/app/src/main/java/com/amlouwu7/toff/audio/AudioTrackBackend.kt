@@ -28,12 +28,40 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
 
     companion object {
         private const val TAG = "AudioTrackBackend"
+
+        /** Intervalo entre chequeos del watchdog de playbackHeadPosition (ms). */
+        private const val WATCHDOG_INTERVAL_MS = 500L
+
+        /** Congelación de la cabeza (ms) que dispara el safeguard tras
+         *  [BP] ON->OFF con release USB reciente. */
+        private const val WATCHDOG_STALL_MS = 3000L
     }
 
     override val mode: OutputMode = OutputMode.STANDARD
 
     override var detail: String = "AudioTrack → salida del sistema"
         private set
+
+    /**
+     * true = este open() sigue a un [BP] ON->OFF con release USB reciente
+     * (lo arma [com.amlouwu7.toff.engine.PlaybackEngine] vía
+     * armPostUsbCloseWatchdog). Habilita el watchdog de
+     * playbackHeadPosition: si el HAL MediaTek conserva un
+     * AudioALSAPlaybackHandlerUsb muerto, el track queda en
+     * PLAYSTATE_PLAYING sin avanzar la cabeza (o getPresentationPosition
+     * falla) y el silencio es permanente; el watchdog lo registra con claridad
+     * y reintenta stop/flush/play UNA vez para no quedarse colgado.
+     */
+    @Volatile
+    var postUsbCloseWatchdog: Boolean = false
+
+    /** Bytes volcados desde open() (el watchdog sólo vigila la cabeza tras el
+     *  primer write: antes no hay nada que deba avanzar). */
+    @Volatile
+    private var framesWritten: Long = 0L
+
+    @Volatile
+    private var watchdogThread: Thread? = null
 
     /** Diagnóstico del ruteo USB en el último open() (visible en diagnostics()
      *  y en logcat): dispositivo elegido y si setPreferredDevice lo aceptó.
@@ -164,6 +192,8 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
             }
 
             track = built.apply { play() }
+            framesWritten = 0L
+            if (postUsbCloseWatchdog) startHeadWatchdog()
             true
         } catch (_: Throwable) {
             track = null
@@ -202,10 +232,16 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
                     } catch (_: Throwable) {
                         -1
                     }
-                    Log.w(TAG, "AudioTrack.write -> $w (state=$st) usb=$usbDeviceNote")
+                    Log.w(
+                        TAG,
+                        "AudioTrack.write -> $w (state=$st) usb=$usbDeviceNote" +
+                            if (postUsbCloseWatchdog) " [BP]->OFF post-release USB" else ""
+                    )
+                    AudioOutputDiagnostics.append("AudioTrack.write -> $w (state=$st)")
                     return false
                 }
                 off += w
+                framesWritten += w.toLong()
             }
             true
         } catch (_: Throwable) {
@@ -265,7 +301,102 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
         else -> "enc$enc"
     }
 
+    /**
+     * Watchdog de la ruta [BP] ON->OFF: cada [WATCHDOG_INTERVAL_MS] comprueba
+     * que playbackHeadPosition avance mientras el track esté en
+     * PLAYSTATE_PLAYING y ya se haya escrito algo. Una congelación de
+     * [WATCHDOG_STALL_MS] o más delata un AudioALSAPlaybackHandlerUsb muerto
+     * en el HAL MediaTek ("write(), mPcm is NULL!", "getPresentationPosition
+     * Failed"): registra Log.w + AudioOutputDiagnostics con claridad y
+     * reintenta stop/flush/play UNA vez (destraba un write bloqueado y obliga
+     * al HAL a re-preparar el stream) para no quedarse colgado en silencio.
+     * Hilo daemon: muere solo al close() o al liberarse el track.
+     */
+    private fun startHeadWatchdog() {
+        stopHeadWatchdog()
+        val th = Thread({
+            // playbackHeadPosition devuelve int (frames): toda la medición de
+            // la cabeza es Int; stallMs (ms acumulados) es Long.
+            var lastHead = -2
+            var stallMs = 0L
+            var warned = false
+            var recovered = false
+            while (!Thread.currentThread().isInterrupted) {
+                try {
+                    Thread.sleep(WATCHDOG_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                val tr = track ?: return@Thread
+                val st = try {
+                    tr.state
+                } catch (_: Throwable) {
+                    -1
+                }
+                if (st != AudioTrack.PLAYSTATE_PLAYING) {
+                    // Pausa/stop: la cabeza no debe avanzar; se reinicia la medición.
+                    lastHead = -2
+                    stallMs = 0L
+                    continue
+                }
+                if (framesWritten <= 0L) continue // aún no se escribe nada: no es congelación
+                val head = try {
+                    tr.playbackHeadPosition
+                } catch (_: Throwable) {
+                    // getPresentationPosition fallando: sospechoso en sí mismo.
+                    -1
+                }
+                if (head >= 0 && head == lastHead) {
+                    stallMs += WATCHDOG_INTERVAL_MS
+                    if (stallMs >= WATCHDOG_STALL_MS && !warned) {
+                        warned = true
+                        Log.w(
+                            TAG,
+                            "Safeguard [BP]->OFF: AudioTrack en PLAYSTATE_PLAYING pero " +
+                                "playbackHeadPosition lleva ${stallMs} ms sin avanzar " +
+                                "(¿handle muerto del HAL MediaTek? usb=$usbDeviceNote; " +
+                                "getPresentationPosition puede fallar)"
+                        )
+                        AudioOutputDiagnostics.append(
+                            "AudioTrack sin avanzar tras [BP] OFF " +
+                                "(${stallMs} ms): ¿handle muerto del HAL?"
+                        )
+                        if (!recovered) {
+                            recovered = true
+                            Log.i(TAG, "Safeguard: reintentando stop/flush/play del AudioTrack (1 vez)")
+                            try {
+                                tr.stop()
+                                tr.flush()
+                                tr.play()
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Safeguard stop/flush/play falló", t)
+                            }
+                            lastHead = -2
+                            stallMs = 0L
+                        }
+                    }
+                } else {
+                    if (warned) {
+                        Log.i(TAG, "Safeguard: playbackHeadPosition avanza de nuevo (stall=${stallMs} ms)")
+                    }
+                    warned = false
+                    stallMs = 0L
+                }
+                lastHead = head
+            }
+        }, "ToffAtWatchdog")
+        th.isDaemon = true
+        th.start()
+        watchdogThread = th
+    }
+
+    private fun stopHeadWatchdog() {
+        watchdogThread?.interrupt()
+        watchdogThread = null
+    }
+
     override fun close() {
+        stopHeadWatchdog()
         try {
             track?.stop()
         } catch (_: Throwable) {
