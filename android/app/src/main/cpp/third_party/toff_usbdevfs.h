@@ -78,6 +78,12 @@ struct usbdevfs_ioctl {
 #define USBDEVFS_IOCTL _IOWR('U', 18, struct usbdevfs_ioctl)
 #define USBDEVFS_DISCONNECT _IO('U', 22)
 #define USBDEVFS_CONNECT _IO('U', 23)
+/* Reset del dispositivo USB (re-enumeración equivalente a desconexión
+ * física). Fallback ACOTADO (una vez por release) cuando el DAC no se
+ * re-enumeró en AudioService tras el re-acople de snd-usb-audio. El fd
+ * queda inservible después del ioctl: el caller lo cierra de inmediato.
+ * (Si existe <linux/usbdevice_fs.h> del sistema, él ya lo define.) */
+#define USBDEVFS_RESET _IO('U', 20)
 
 #define USBDEVFS_URB_TYPE_ISO 0
 #define USBDEVFS_URB_ISO_ASAP 0x02

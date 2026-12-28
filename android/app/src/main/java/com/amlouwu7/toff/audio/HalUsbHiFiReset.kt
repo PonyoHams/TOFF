@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -30,6 +31,19 @@ import android.util.Log
  * ([com.amlouwu7.toff.engine.PlaybackEngine]) cae al cooldown pasivo sólo si
  * el DAC no declara tasa HiFi (dispositivos no-MediaTek o DACs sin
  * 96/192 kHz) o si el track no puede abrirse.
+ *
+ * ORDEN OBLIGATORIO (fix del silencio BP ON->OFF en el FIIO QX13): el
+ * llamador DEBE invocar esto DESPUÉS de que el stream transitorio de flags 4
+ * (T_FAST) disparado por un toque del sistema/UI durante la liberación USB
+ * haya entrado en standby (~2.1 s en MediaTek; el engine espera
+ * HAL_STANDBY_WAIT_MS desde el release). Si se dispara antes, el track
+ * silencioso propio se acopla al MISMO T_PRIMARY envenenado
+ * (AudioALSAPlaybackHandlerUsb con mPcm == NULL, "proxy_prepare fail, ret
+ * -22") y al cerrarlo deja flags 8 (T_DEEP) vivo: T_PRIMARY nunca se libera
+ * y el AudioTrack real posterior queda colgado del mismo handler muerto
+ * (silencio permanente). Tras stop() se deja un margen breve para que el HAL
+ * procese el cierre del stream antes de que el llamador abra el AudioTrack
+ * real.
  */
 object HalUsbHiFiReset {
 
@@ -41,6 +55,11 @@ object HalUsbHiFiReset {
     /** Cuánto corre el track silencioso (ms): suficiente para que el HAL abra
      *  y ejecute el PCM en modo HiFi antes de stop()/release(). */
     private const val SILENCE_RUN_MS = 80L
+
+    /** Margen tras stop() (ms) para que el HAL procese el cierre del stream
+     *  silencioso ANTES de que el llamador abra el AudioTrack real: evita que
+     *  ambos se solapen sobre el mismo T_PRIMARY. */
+    private const val STOP_SETTLE_MS = 20L
 
     /**
      * Fuerza standbyAllStreams() en el HAL MediaTek abriendo un track
@@ -126,6 +145,7 @@ object HalUsbHiFiReset {
             )
             return false
         }
+        val startedAt = SystemClock.elapsedRealtime()
         return try {
             t.play()
             // Bloque de ceros que cabe en el buffer (write inmediato, sin
@@ -147,7 +167,19 @@ object HalUsbHiFiReset {
                 Thread.currentThread().interrupt()
             }
             t.stop()
-            Log.i(TAG, "HiFi force reset ejecutado (track silencioso detenido/liberado)")
+            // Margen para que el HAL procese el cierre del stream silencioso
+            // antes de que el llamador abra el AudioTrack real (mismo
+            // T_PRIMARY: nada de solapar open/close).
+            try {
+                Thread.sleep(STOP_SETTLE_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            Log.i(
+                TAG,
+                "HiFi force reset ejecutado (track silencioso detenido/liberado) " +
+                    "en ${SystemClock.elapsedRealtime() - startedAt} ms"
+            )
             true
         } catch (t2: Throwable) {
             Log.w(

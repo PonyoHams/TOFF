@@ -112,6 +112,8 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         descBlob: ByteArray, sampleRate: Int, channels: Int, bitDepthSrc: Int
     ): Int
     private external fun nativeAttachKernelDriver(fd: Int, ifaceNumber: Int): Int
+    private external fun nativeSetPaused(handle: Long, paused: Boolean)
+    private external fun nativeUsbReset(fd: Int): Int
 
     companion object {
         private const val TAG = "UsbDirectBackend"
@@ -229,6 +231,58 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         }
 
         /**
+         * Fallback ACOTADO de último recurso: [USBDEVFS_RESET] sobre el DAC
+         * (re-enumeración equivalente a una desconexión física). Lo decide
+         * [com.amlouwu7.toff.engine.PlaybackEngine] sólo cuando, tras
+         * releaseInterface + attachKernelDriver, el DAC sigue presente en
+         * UsbManager pero NO se re-enumeró en AudioService/AudioManager, y lo
+         * limita a UNA vez por release (el engine lo marca con
+         * lastUsbResetForRelease: sin bucles de desconexión).
+         *
+         * Abre una conexión TEMPORAL dedicada: tras el ioctl el dispositivo se
+         * resetea y ese fd queda inservible (se cierra de inmediato). El
+         * permiso USB es por VID:PID y sobrevive al reset; el engine vuelve a
+         * buscar el dispositivo con [findAudioDevice] tras re-enumerar.
+         * Devuelve un resultado legible para el logcat (nunca lanza).
+         *
+         * [nativeUsbReset] es un external fun de INSTANCIA (mismo patrón JNI
+         * ya probado del resto de la clase: se enlaza por thiz), así que se
+         * invoca desde una instancia desechable de [UsbDirectBackend] (su
+         * constructor sólo guarda el Context y obtiene el UsbManager: sin
+         * efectos secundarios ni recursos que liberar).
+         */
+        fun resetDevice(context: Context?, mgr: UsbManager?, dev: UsbDevice?): String {
+            if (context == null || mgr == null || dev == null) {
+                return "sin context/manager/dispositivo"
+            }
+            if (!nativeAvailable) return "librería nativa no disponible"
+            var conn: UsbDeviceConnection? = null
+            return try {
+                conn = mgr.openDevice(dev)
+                    ?: return "openDevice devolvió null"
+                val fd = try {
+                    conn.fileDescriptor
+                } catch (_: Throwable) {
+                    -1
+                }
+                if (fd < 0) return "fileDescriptor inválido"
+                val rc = UsbDirectBackend(context).callUsbReset(fd)
+                if (rc == 0) {
+                    "USBDEVFS_RESET ok (re-enumeración en curso)"
+                } else {
+                    "USBDEVFS_RESET rc=$rc"
+                }
+            } catch (t: Throwable) {
+                "excepción: ${t.javaClass.simpleName}: ${t.message}"
+            } finally {
+                try {
+                    conn?.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        /**
          * Pide permiso USB para [device] mostrando el diálogo del sistema. El
          * resultado llega por un BroadcastReceiver de un solo uso (registered
          * con RECEIVER_NOT_EXPORTED en Android 13+) usando un PendingIntent
@@ -324,6 +378,12 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         return false
     }
 
+    /** Puente de instancia hacia el external [nativeUsbReset] (USBDEVFS_RESET,
+     *  fallback acotado de re-enumeración): lo usa [resetDevice] del companion
+     *  desde una instancia desechable. Mantiene el patrón JNI de INSTANCIA
+     *  (enlace por thiz) idéntico al resto de external funs de la clase. */
+    private fun callUsbReset(fd: Int): Int = nativeUsbReset(fd)
+
     /**
      * Libera handle nativo, claims y conexión USB sin tocar la telemetría
      * (para limpiar fallos dentro de open() sin pisar lastOpenEvent). Con
@@ -333,6 +393,14 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         captureDetail: Boolean = false,
         markClosed: Boolean = false
     ) {
+        // Fase [release]: marca temporal para el log de la transición
+        // (releaseInterface + attachKernelDriver encadenados SIN pausa). Esta
+        // liberación corre en el hilo dedicado ToffWriter (nunca en el hilo de
+        // UI) y está serializada por usbTransitionLock: el toque del sistema/
+        // UI que dispara createAudioPatch en flags 4 (T_FAST) no puede solapar
+        // dos cierres, sólo correr en paralelo (lo gestiona el margen de
+        // asentamiento del HAL en PlaybackEngine antes de abrir AudioTrack).
+        val releaseStartMs = SystemClock.elapsedRealtime()
         val h = synchronized(handleLock) {
             val cur = handle
             if (cur != 0L && captureDetail) {
@@ -447,11 +515,20 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                     // Timestamp EXACTO de fin de releaseInterface +
                     // attachKernelDriver: se marca JUSTO al terminar el
                     // re-acople (dentro del usbTransitionLock, no antes ni
-                    // después de conn.close()). PlaybackEngine lo usa para el
-                    // enfriamiento del HAL MediaTek (~2.1 s de standby que
-                    // destruye el handler USB zombi) antes de abrir AudioTrack.
+                    // después de conn.close()). PlaybackEngine lo usa como
+                    // t=0 de la transición: margen de asentamiento del HAL
+                    // MediaTek (standby ~2.1-2.3 s del flags 4 transitorio que
+                    // dispara un toque de UI durante la liberación) antes de
+                    // abrir AudioTrack / correr el force-reset HiFi.
                     if (ifaces.isNotEmpty()) {
                         lastReleaseElapsedMs = SystemClock.elapsedRealtime()
+                        Log.i(
+                            TAG,
+                            "USB transition [release+attachKernelDriver] DONE " +
+                                "total=${lastReleaseElapsedMs - releaseStartMs} ms " +
+                                "(t=0 de la transición; UsbAlsaManager: alsaFileAdded " +
+                                "se dispara tras este punto)"
+                        )
                     }
                     lastUsbCloseReport =
                         "urbsEnVuelo=$urbsInFlight ${report.toString().trim()}".trim()
@@ -673,6 +750,19 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     override fun onPausedChanged(paused: Boolean) {
         // En pausa el decodificador deja de producir; el ring drena y los URBs
         // se quedan sin datos (silencio). No se paran los URBs para evitar clics.
+        // Se avisa al motor nativo: en pausa (y durante la ventana de gracia
+        // posterior al resume/flush-seek) el silencio del ring es INTENCIONAL
+        // y iso_thread no debe contarlo como underrun real (antes: underruns=285
+        // en una sesión con pausas/seek, sin urbErrors).
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) {
+                try {
+                    nativeSetPaused(h, paused)
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     /** ¿Hay una sesión USB nativa abierta y el DAC sigue presente/permiso? */

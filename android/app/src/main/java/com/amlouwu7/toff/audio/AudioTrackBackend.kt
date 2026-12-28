@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -85,6 +86,10 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
 
     override fun open(format: PcmFormat): Boolean {
         close()
+        // Fase [audioTrackOpen] de la transición [BP] ON->OFF: duración REAL
+        // de la apertura (incluye los reintentos de re-enumeración USB) para
+        // el logcat. El engine además registra el t+ desde el release USB.
+        val openStartMs = SystemClock.elapsedRealtime()
         return try {
             val native = PcmFormats.nativeEncodingFor(format.pcmEncoding)
             val encoding: Int
@@ -194,8 +199,18 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
             track = built.apply { play() }
             framesWritten = 0L
             if (postUsbCloseWatchdog) startHeadWatchdog()
+            Log.i(
+                TAG,
+                "AudioTrack transition [audioTrackOpen] OK " +
+                    "en ${SystemClock.elapsedRealtime() - openStartMs} ms | $detail"
+            )
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(
+                TAG,
+                "AudioTrack open falló tras ${SystemClock.elapsedRealtime() - openStartMs} ms: " +
+                    "${t.javaClass.simpleName}: ${t.message} | usb=$usbDeviceNote"
+            )
             track = null
             false
         }

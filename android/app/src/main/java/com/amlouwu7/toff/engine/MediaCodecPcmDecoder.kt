@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.util.Log
 import com.amlouwu7.toff.audio.PcmFormat
 import java.util.ArrayDeque
 
@@ -25,8 +26,27 @@ import java.util.ArrayDeque
  */
 abstract class MediaCodecPcmDecoder : AudioDecoder {
 
+    companion object {
+        private const val TAG = "MediaCodecPcmDecoder"
+
+        /** Pausa (ms) entre flush() y start() en [seekToMs]: el flush nativo
+         *  de CCodec es ASÍNCRONO y necesita unos ms para aplicar la
+         *  transición a Flushed antes de reiniciar el componente. */
+        private const val FLUSH_SETTLE_MS = 30L
+    }
+
     protected var extractor: MediaExtractor? = null
     protected var codec: MediaCodec? = null
+
+    /** Estado EXPLÍCITO del ciclo de vida de [codec] (MediaCodec no expone su
+     *  estado real): true desde que start() lo puso en marcha hasta el
+     *  próximo flush/release. Permite a [seekToMs] proteger el reinicio: en
+     *  componentes como c2.android.raw.decoder (MediaTek) el flush nativo
+     *  puede quedar pendiente y el codec seguir "Running"; un start() ahí
+     *  emite "start() is valid only at Configured state; currently at Running
+     *  state" (visible al alternar [BP] con posición conservada). */
+    @Volatile
+    private var codecStarted: Boolean = false
 
     private var _format: PcmFormat? = null
     override val format: PcmFormat? get() = _format
@@ -102,8 +122,37 @@ abstract class MediaCodecPcmDecoder : AudioDecoder {
             inputEos = false
             outputEos = false
             c.flush()
+            // El flush nativo de CCodec es ASÍNCRONO: en componentes como
+            // c2.android.raw.decoder (MediaTek) el codec puede seguir en estado
+            // "Running" justo después de flush(), y un start() inmediato emite
+            // "E MediaCodec: start() is valid only at Configured state;
+            // currently at Running state" (aparecía al reabrir el AudioTrack
+            // tras alternar [BP] con posición conservada). Una pausa breve deja
+            // que la transición a Flushed se aplique.
+            try {
+                Thread.sleep(FLUSH_SETTLE_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             ext.seekTo(ms.coerceAtLeast(0L) * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            c.start()
+            if (codecStarted) {
+                // Reinicio PROTEGIDO: si el componente aún no completó el flush
+                // (sigue Running), start() es inválido — el extractor ya está
+                // resincronizado por seekTo() y la decodificación continúa con
+                // las entradas nuevas sin reiniciar el codec.
+                try {
+                    c.start()
+                } catch (e: IllegalStateException) {
+                    Log.w(
+                        TAG,
+                        "seekToMs: start() tras flush() rechazado " +
+                            "(${e.message}); codec aún en Running — continúa sin reiniciar"
+                    )
+                }
+            } else {
+                c.start()
+                codecStarted = true
+            }
             true
         } catch (_: Throwable) {
             false
@@ -168,6 +217,9 @@ abstract class MediaCodecPcmDecoder : AudioDecoder {
             val c = createCodec()
             c.configure(fmt, null, null, 0)
             c.start()
+            // El codec ya está en marcha: si afterCodecStarted fallara, el
+            // bookkeeping debe seguir en true (evita un start() redundante).
+            codecStarted = true
             afterCodecStarted(c)
             codec = c
             true
@@ -226,6 +278,7 @@ abstract class MediaCodecPcmDecoder : AudioDecoder {
         inputEos = false
         outputEos = false
         _format = null
+        codecStarted = false
         try {
             codec?.stop()
         } catch (_: Throwable) {

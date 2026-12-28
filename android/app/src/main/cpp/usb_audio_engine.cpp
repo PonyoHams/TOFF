@@ -117,6 +117,11 @@ struct Engine {
     pthread_t isoThread;
     atomic_int running;
     atomic_int stopRequested;
+    /* 1 mientras el motor está EN PAUSA (onPausedChanged -> nativeSetPaused):
+     * el silencio del ring en pausa/tras reanudar es INTENCIONAL (el
+     * decodificador deja de producir) y no debe contarse como underrun real
+     * en iso_thread (sesión BP 1: underruns=285 por pausas/flush/seek). */
+    atomic_int pausedFlag;
     atomic_int initDone;    /* 1 al terminar el submit inicial de URBs */
     atomic_int urbActive;   /* URBs submitidos y en vuelo ahora mismo */
 
@@ -639,7 +644,28 @@ static void *iso_thread(void *arg) {
      * silencio es intencional y NO es un underrun; solo se cuenta una vez que
      * el stream ya entregó muestras reales. */
     int leadIn = 1;
+
+    /* Silencio INTENCIONAL vs underrun real (pausa/seek de la sesión BP 1:
+     * underruns=285 sin urbErrors): el ring se vacía al pausar (el decodificador
+     * deja de producir) y tras un flush/seek el writer/decoder necesita unos
+     * cientos de ms para repoblarlo. relUs() da el tiempo monotónico para
+     * acotar esas ventanas de gracia sin depender de contadores de URBs. */
+    auto relUs = []() -> int64_t {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t)ts.tv_sec * 1000000LL + (int64_t)ts.tv_nsec / 1000LL;
+    };
+    int64_t silenceGraceUntilUs = 0; /* tras flush/seek: no contar underruns */
+    int wasPaused = 0;               /* flanco 1->0 de pausedFlag (resume) */
+
     auto refill = [&](Urb &u, double tickFrames) {
+        /* Flanco de reanudación: al salir de pausa el writer/decoder tarda unos
+         * ms en repoblar el ring; ese silencio no es un underrun real. */
+        int pausedNow = atomic_load(&e->pausedFlag);
+        if (!pausedNow && wasPaused) {
+            silenceGraceUntilUs = relUs() + 300000; /* 300 ms de gracia */
+        }
+        wasPaused = pausedNow;
         const int numPackets = (u.numPackets > 0 && u.numPackets <= ISO_PACKETS_PER_URB)
                                    ? u.numPackets : ISO_PACKETS_PER_URB;
         /* El acumulador y el URB razonan en FRAMES; el ring en SAMPLES
@@ -672,6 +698,10 @@ static void *iso_thread(void *arg) {
             flushFadeTotal = (int)((double)e->sampleRate * 0.006);
             if (flushFadeTotal < 1) flushFadeTotal = 1;
             flushFadeRemaining = flushFadeTotal;
+            /* Tras un flush/seek el ring queda vacío y el writer/decoder
+             * necesita tiempo para repoblarlo (nativeWrite aborta con -3
+             * mientras llega el chunk nuevo): ese silencio es intencional. */
+            silenceGraceUntilUs = relUs() + 400000; /* 400 ms de gracia */
             atomic_store_explicit(&e->flushApplied, appliedFlush, memory_order_release);
         }
         int gotSamples;
@@ -697,7 +727,15 @@ static void *iso_thread(void *arg) {
             int hadData = gotSamples > 0;
             gotRealData = hadData;
             if (gotSamples < wantSamples) {
-                if (!leadIn) atomic_fetch_add(&e->underruns, 1);
+                /* Underrun REAL solo si no hay lead-in, el motor no está en
+                 * pausa y ya pasó la ventana de gracia post-flush/resume:
+                 * el silencio intencional (pausa, seek, repoblado del ring)
+                 * no debe ensuciar la telemetría de underruns. */
+                int intentionalSilence = pausedNow ||
+                    (relUs() < silenceGraceUntilUs);
+                if (!leadIn && !intentionalSilence) {
+                    atomic_fetch_add(&e->underruns, 1);
+                }
                 memset(pcm, 0, (size_t)wantSamples * sizeof(int32_t));
                 gotSamples = wantSamples;
             }
@@ -1071,6 +1109,7 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     atomic_init(&e->minSeekGen, 0);
     atomic_init(&e->running, 1);
     atomic_init(&e->stopRequested, 0);
+    atomic_init(&e->pausedFlag, 0);
     atomic_init(&e->initDone, 0);
     atomic_init(&e->urbActive, 0);
     atomic_init(&e->underruns, 0);
@@ -1302,6 +1341,21 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeSetMute(JNIEnv *env, jobject
     }
     return r == 0 ? JNI_TRUE : JNI_FALSE;
 }
+
+/* Pausa/reanuda la contabilidad de underruns del hilo iso (onPausedChanged
+ * del backend). El ring sigue drenando a silencio en pausa (no se paran los
+ * URBs para evitar clics), pero ese silencio es intencional: con pausedFlag=1
+ * iso_thread NO lo cuenta como underrun real. Barato (atomic store): seguro
+ * bajo handleLock. */
+JNIEXPORT void JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeSetPaused(
+    JNIEnv *env, jobject, jlong handle, jboolean paused) {
+    (void)env;
+    Engine *e = (Engine *)(intptr_t)handle;
+    if (!e) return;
+    atomic_store(&e->pausedFlag, paused ? 1 : 0);
+}
+
 JNIEXPORT void JNICALL
 Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeFlush(
     JNIEnv *env, jobject, jlong handle, jlong seekGen) {
@@ -1381,6 +1435,30 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeAttachKernelDriver(
     }
     LOGI("USBDEVFS_CONNECT(iface=%d): sin driver coincidente (device_attach=0)",
          (int)ifaceNumber);
+    return 0;
+}
+
+/* Fallback ACOTADO de último recurso: reset del dispositivo USB
+ * (USBDEVFS_RESET, re-enumeración equivalente a una desconexión física).
+ * Solo lo invoca PlaybackEngine (vía UsbDirectBackend.resetDevice) cuando,
+ * tras releaseInterface + attachKernelDriver, el DAC sigue presente en
+ * UsbManager pero NO se re-enumeró en AudioService/AudioManager; el engine
+ * lo limita a UNA vez por release (sin bucles de desconexión).
+ * Requisitos: fd de una conexión temporal abierta SOLO para esto (tras el
+ * ioctl el dispositivo se resetea y el fd queda inservible: el caller lo
+ * cierra de inmediato). Devuelve 0 si el ioctl se aceptó, <0 = -errno. */
+JNIEXPORT jint JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeUsbReset(
+    JNIEnv *env, jobject, jint fd) {
+    (void)env;
+    if (fd < 0) return -EINVAL;
+    int r = ioctl(fd, USBDEVFS_RESET, 0);
+    if (r != 0) {
+        int err = errno;
+        LOGW("USBDEVFS_RESET fd=%d falló errno=%d (%s)", fd, err, strerror(err));
+        return -err;
+    }
+    LOGI("USBDEVFS_RESET fd=%d OK: dispositivo reseteado (re-enumeración en curso)", fd);
     return 0;
 }
 

@@ -110,6 +110,18 @@ class PlaybackEngine(private val context: Context) {
          *  los handlers USB de flags 4/flags 8 antes de abrir el AudioTrack
          *  real tras [BP] ON->OFF. */
         private const val HAL_RESET_SETTLE_MS = 400L
+
+        /** Margen de asentamiento (standby) del HAL MediaTek ANTES del
+         *  force-reset HiFi (ms). Un toque del sistema/UI puede disparar
+         *  createAudioPatch en flags 4 (T_FAST) ~120 ms antes de que termine
+         *  attachKernelDriver; ese stream transitorio tarda ~2.1 s en entrar
+         *  en standby y cerrar su AudioALSAPlaybackHandlerUsb. Si el
+         *  [HalUsbHiFiReset] corre antes, su propio track silencioso se acopla
+         *  al MISMO T_PRIMARY envenenado (mPcm == NULL, "proxy_prepare fail,
+         *  ret -22") y deja flags 8 (T_DEEP) vivo, que impide liberar
+         *  T_PRIMARY (silencio permanente en el logcat del FIIO QX13). El
+         *  reset sólo se dispara después de esta ventana desde el release. */
+        private const val HAL_STANDBY_WAIT_MS = 2300L
     }
 
     /** Perfil guardado por DAC USB (VID:PID): volumen seguro, [BP] y UAC2. */
@@ -218,6 +230,13 @@ class PlaybackEngine(private val context: Context) {
      *  release (no se repite en cada pista mientras el usuario no vuelva a
      *  alternar [BP]); un release nuevo (releasedAt mayor) lo rearma. */
     @Volatile private var lastHalResetForRelease: Long = 0L
+
+    /** Valor de [UsbDirectBackend.lastReleaseElapsedMs] del último release USB
+     *  sobre el que ya se ejecutó el fallback ACOTADO de USBDEVFS_RESET
+     *  (sólo si el DAC no se re-enumeró en AudioService tras el re-acople):
+     *  como máximo UNA vez por release, para no causar bucles de
+     *  desconexiones. Un release nuevo lo rearma. */
+    @Volatile private var lastUsbResetForRelease: Long = 0L
 
     // --- ReplayGain opcional (sólo con [BP] OFF; ignorado con [BP] ON) ---
 
@@ -2266,6 +2285,18 @@ class PlaybackEngine(private val context: Context) {
             }
             be = fallback
         }
+        // Fase final de la transición [BP] ON->OFF: [audioTrackOpen] con t+
+        // desde el release USB (complementa los logs [release+
+        // attachKernelDriver], [waitEnum], [waitStandby], [hifiReset] y
+        // [cooldown]): permite verificar en el logcat la duración total.
+        val relAt = UsbDirectBackend.lastReleaseElapsedMs
+        if (relAt > 0L) {
+            Log.i(
+                TAG,
+                "USB transition [audioTrackOpen] t+${SystemClock.elapsedRealtime() - relAt} ms " +
+                    "desde release backend=${be.javaClass.simpleName} formato=${fmt.describe()}"
+            )
+        }
         return Session(sessionEpoch, track, dec, be, fmt, dec.sourceFormat)
     }
 
@@ -2284,26 +2315,36 @@ class PlaybackEngine(private val context: Context) {
      * cancelación inmediata si openEpoch != epoch || stopRequested ||
      * state != PLAYING.
      *
-     * Tres fases:
+     * Fases (cada una registrada en el logcat con su duración, tag
+     * "USB transition [fase]"):
      *  1. Re-enumeración: UsbAudioDevices.findUsbOutput(context) != null
      *     (tope 1800 ms; antes AudioTrack abría sin dispositivo USB porque
      *     AudioService aún no terminaba "listAudioPorts"). Mientras
      *     UsbDirectBackend era dueño del DAC, snd-usb-audio estaba desacoplado
      *     y el DAC NO figuraba en AudioManager.getDevices: cualquier salida
      *     USB que aparezca ahora es una enumeración nueva, no obsoleta.
-     *  2. Reset DETERMINISTA del HAL MediaTek (sólo con [BP] OFF y DAC
-     *     re-enumerado): el cooldown pasivo de 2800 ms esperando a que
-     *     T_FAST (flags 4) y T_DEEP (flags 8) entren en standby por su cuenta
-     *     es frágil — si flags 4 se reactiva (createAudioPatch/UI/toques), el
-     *     HAL no cierra AudioALSAPlaybackHandlerUsb (mPcm == NULL, "proxy_
-     *     prepare fail, ret -22") y el AudioTrack final se acopla al mismo
-     *     T_PRIMARY muerto (silencio permanente). [HalUsbHiFiReset] abre
+     *  1b. Fallback ACOTADO de USBDEVFS_RESET (1 vez por release): si el DAC
+     *     sigue en UsbManager pero NO se re-enumeró en AudioService, se resetea
+     *     el dispositivo (re-enumeración equivalente a desconexión física) y
+     *     se vuelve a esperar. Sin bucles de desconexión.
+     *  2. Margen de asentamiento (standby) del HAL MediaTek, sólo con [BP] OFF
+     *     y cuando aún no se ha corrido el reset de este release: un toque del
+     *     sistema/UI puede disparar createAudioPatch en flags 4 (T_FAST) ~120 ms
+     *     antes de que termine attachKernelDriver; ese stream transitorio tarda
+     *     ~2.1 s en entrar en standby y cerrar su AudioALSAPlaybackHandlerUsb.
+     *     Se espera a que esa ventana (HAL_STANDBY_WAIT_MS) pase ANTES de
+     *     tocar el HAL con un track propio.
+     *  3. Reset DETERMINISTA del HAL MediaTek (sólo con [BP] OFF, DAC
+     *     re-enumerado y tras el margen de standby): [HalUsbHiFiReset] abre
      *     brevemente un track silencioso a tasa HiFi (96/192 kHz) dirigido al
      *     DAC, lo que dispara setAllStreamHiFi() -> standbyAllStreams() en
      *     AudioALSAStreamManager y cierra de forma definitiva flags 4 y
      *     flags 8 antes de que el AudioTrack real abra. Como mucho una vez
-     *     por release (lastHalResetForRelease).
-     *  3. Fallback: si no hubo tasa HiFi (DAC/no-MediaTek sin 96-192 kHz) o el
+     *     por release (lastHalResetForRelease). Ahora que corre tras el
+     *     standby, su track ya NO se acopla a un T_PRIMARY envenenado por un
+     *     flags 4 transitorio (antes: el reset corría ~200 ms tras el release,
+     *     dejaba flags 8 vivo y T_PRIMARY colgaba con mPcm == NULL).
+     *  4. Fallback: si no hubo tasa HiFi (DAC/no-MediaTek sin 96-192 kHz) o el
      *     reset falló, se aplica el cooldown pasivo histórico (>= 2800 ms
      *     desde lastReleaseElapsedMs con [BP] OFF; 0 con [BP] ON, porque la
      *     ruta bit-perfect se reabre por sí misma sin AudioTrack por encima
@@ -2321,6 +2362,18 @@ class PlaybackEngine(private val context: Context) {
         val halCooldownMs = if (!bitPerfectEnabled) 2800L else 0L
         val startedAt = SystemClock.elapsedRealtime()
         val stillValid = { openEpoch == epoch && !stopRequested && state == State.PLAYING }
+        // Log de fases de la transición [BP] ON->OFF: t+ desde el release
+        // (lastReleaseElapsedMs, marcado al terminar releaseInterface +
+        // attachKernelDriver) y espera activa de esta función. Verificable en
+        // el próximo logcat con grep "USB transition".
+        fun logPhase(phase: String, detail: String = "") {
+            val now = SystemClock.elapsedRealtime()
+            Log.i(
+                TAG,
+                "USB transition [$phase] t+${now - releasedAt} ms desde release " +
+                    "(espera activa ${now - startedAt} ms) $detail"
+            )
+        }
 
         // --- Fase 1: re-enumeración del DAC por AudioService ---
         var usbSeen: AudioDeviceInfo? = null
@@ -2330,17 +2383,65 @@ class PlaybackEngine(private val context: Context) {
             if (SystemClock.elapsedRealtime() - releasedAt >= enumTimeoutMs) break
             sleepQuiet(50)
         }
+        logPhase("waitEnum", "re-enumerado=${usbSeen != null}")
 
-        // --- Fase 2: force-reset HiFi determinista del HAL ([BP] OFF) ---
+        // --- Fase 1b: fallback ACOTADO de USBDEVFS_RESET (1 vez por release) ---
+        // El DAC sigue presente en UsbManager pero AudioService no lo volvió a
+        // listar tras el re-acople de snd-usb-audio: sin esto, AudioTrack
+        // abriría en la salida del sistema (silencio aparente en el DAC). Se
+        // limita a UNA vez por release (lastUsbResetForRelease) para no causar
+        // bucles de desconexiones.
+        if (usbSeen == null && stillValid()) {
+            val dev = UsbDirectBackend.findAudioDevice(usbMgr)
+            if (dev != null && lastUsbResetForRelease < releasedAt) {
+                lastUsbResetForRelease = releasedAt
+                Log.w(
+                    TAG,
+                    "USB: DAC en UsbManager pero NO re-enumerado en AudioService tras " +
+                        "${enumTimeoutMs} ms; fallback USBDEVFS_RESET (1 vez por release)"
+                )
+                val res = UsbDirectBackend.resetDevice(context, usbMgr, dev)
+                Log.i(TAG, "USB: USBDEVFS_RESET -> $res")
+                val resetAt = SystemClock.elapsedRealtime()
+                while (stillValid()) {
+                    usbSeen = UsbAudioDevices.findUsbOutput(context)
+                    if (usbSeen != null) break
+                    if (SystemClock.elapsedRealtime() - resetAt >= enumTimeoutMs) break
+                    sleepQuiet(50)
+                }
+                logPhase("usbReset", "re-enumerado=${usbSeen != null}")
+            }
+        }
+
+        // --- Fase 2: margen de asentamiento (standby) del HAL MediaTek ---
+        // Sólo con [BP] OFF y cuando el reset de este release aún no ha
+        // corrido (las reaperturas posteriores del mismo release no esperan
+        // de nuevo). Un toque del sistema/UI puede abrir flags 4 (T_FAST)
+        // ~120 ms antes de que termine attachKernelDriver; ese stream
+        // transitorio tarda ~2.1 s en entrar en standby y cerrar su handler
+        // USB. El force-reset HiFi (fase 3) NO debe correr antes: su propio
+        // track silencioso se acoplaría al T_PRIMARY envenenado (mPcm == NULL)
+        // y dejaría flags 8 (T_DEEP) vivo, que impide liberar T_PRIMARY.
+        if (!bitPerfectEnabled && lastHalResetForRelease < releasedAt && stillValid()) {
+            while (stillValid()) {
+                val sinceRelease = SystemClock.elapsedRealtime() - releasedAt
+                if (sinceRelease < 0L) break // reloj inesperado: no bloquear
+                if (sinceRelease >= HAL_STANDBY_WAIT_MS) break
+                sleepQuiet(50)
+            }
+            logPhase("waitStandby", "margen ${HAL_STANDBY_WAIT_MS} ms cumplido")
+        }
+
+        // --- Fase 3: force-reset HiFi determinista del HAL ([BP] OFF) ---
         // Corre DESPUÉS de releaseInterface + attachKernelDriver
         // (lastReleaseElapsedMs se marca justo al concluir el re-acople, dentro
-        // de usbTransitionLock) y de la re-enumeración por AudioService/
-        // UsbAlsaManager (usbSeen != null).
+        // de usbTransitionLock), de la re-enumeración por AudioService/
+        // UsbAlsaManager (usbSeen != null) y del margen de standby (fase 2).
         var resetDone = false
         if (!bitPerfectEnabled && halCooldownMs > 0L && usbSeen != null &&
             lastHalResetForRelease < releasedAt && stillValid()
         ) {
-            // Se marca ANTES de correr: si fallara, la fase 3 cae al cooldown
+            // Se marca ANTES de correr: si fallara, la fase 4 cae al cooldown
             // fijo y no se reintenta el reset para este mismo release.
             lastHalResetForRelease = releasedAt
             val resetOk = try {
@@ -2365,9 +2466,10 @@ class PlaybackEngine(private val context: Context) {
                         "apertura falló); fallback al cooldown fijo de $halCooldownMs ms"
                 )
             }
+            logPhase("hifiReset", "ejecutado=$resetDone")
         }
 
-        // --- Fase 3: cooldown pasivo histórico (fallback de la fase 2) ---
+        // --- Fase 4: cooldown pasivo histórico (fallback de la fase 3) ---
         if (!resetDone) {
             var cooldownAnnounced = false
             while (stillValid()) {
@@ -2385,6 +2487,7 @@ class PlaybackEngine(private val context: Context) {
                 }
                 sleepQuiet(50)
             }
+            logPhase("cooldown", "resetHiFi=$resetDone")
         }
         val waitedMs = SystemClock.elapsedRealtime() - startedAt
         if (waitedMs > 0L) {
