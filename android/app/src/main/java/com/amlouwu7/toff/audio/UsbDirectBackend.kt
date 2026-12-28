@@ -83,6 +83,23 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private val handleLock = Any()
     private var descBlob: ByteArray? = null
 
+    // --- Diagóstico de lectura del descriptor de configuración (open/infoDump) ---
+
+    /** Origen del blob de configuración del último intento: "EP0(idx=N)",
+     *  "rawDescriptors" o "—" (se muestra en «Info USB»). */
+    @Volatile private var lastConfigDescSource: String = "—"
+
+    /** Motivo detallado del último fallo de [fetchConfigDescriptor]: códigos
+     *  EP0 por intento (r/r2 + wValue) y estado de rawDescriptors. Lo consume
+     *  failOpen() para que el motivo real llegue a «Info USB». */
+    @Volatile private var lastConfigDescFailure: String = "—"
+
+    /** Códigos r/r2 del último intento de [readConfigWith] (telemetría EP0). */
+    @Volatile private var lastConfigCodes: String = "—"
+
+    /** Motivo por el que [readConfigFromRawDescriptors] no pudo aportar el blob. */
+    @Volatile private var lastRawDescFailure: String = "—"
+
     // Sesión abierta: se usa para decidir si se puede reutilizar entre pistas
     // (misma tasa/canales/altSetting sin pasar por nativeStop/alt=0/open).
     @Volatile private var openedSampleRate: Int = 0
@@ -118,6 +135,14 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     companion object {
         private const val TAG = "UsbDirectBackend"
         const val ACTION_USB_PERMISSION = "com.amlouwu7.toff.USB_PERMISSION"
+
+        /** Intentos de GET_DESCRIPTOR(config) por wValue antes de pasar al
+         *  siguiente índice / fallback (EP0 puede estar mudo unos ms tras un
+         *  USBDEVFS_RESET o un re-acople de snd-usb-audio). */
+        private const val CONFIG_DESC_ATTEMPTS = 3
+
+        /** Pausa corta entre reintentos de GET_DESCRIPTOR(config). */
+        private const val CONFIG_DESC_RETRY_PAUSE_MS = 100L
 
         /** ¿Está cargada la librería nativa? (false -> nunca se elige USB). */
         @Volatile
@@ -250,6 +275,12 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
          * invoca desde una instancia desechable de [UsbDirectBackend] (su
          * constructor sólo guarda el Context y obtiene el UsbManager: sin
          * efectos secundarios ni recursos que liberar).
+         *
+         * openDevice + USBDEVFS_RESET + close del fd temporal corren dentro de
+         * [usbTransitionLock] (con [usbTransitionActive] = true en try/finally):
+         * nunca se solapan con open()/releaseConnectionResources() de otra
+         * instancia — un reset durante un claim deja el EP0 mudo y el siguiente
+         * GET_DESCRIPTOR(config) falla.
          */
         fun resetDevice(context: Context?, mgr: UsbManager?, dev: UsbDevice?): String {
             if (context == null || mgr == null || dev == null) {
@@ -257,29 +288,41 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             }
             if (!nativeAvailable) return "librería nativa no disponible"
             var conn: UsbDeviceConnection? = null
-            return try {
-                conn = mgr.openDevice(dev)
-                    ?: return "openDevice devolvió null"
-                val fd = try {
-                    conn.fileDescriptor
-                } catch (_: Throwable) {
-                    -1
-                }
-                if (fd < 0) return "fileDescriptor inválido"
-                val rc = UsbDirectBackend(context).callUsbReset(fd)
-                if (rc == 0) {
-                    "USBDEVFS_RESET ok (re-enumeración en curso)"
-                } else {
-                    "USBDEVFS_RESET rc=$rc"
-                }
-            } catch (t: Throwable) {
-                "excepción: ${t.javaClass.simpleName}: ${t.message}"
-            } finally {
+            var result = "—"
+            synchronized(usbTransitionLock) {
+                usbTransitionActive = true
                 try {
-                    conn?.close()
-                } catch (_: Throwable) {
+                    conn = mgr.openDevice(dev)
+                    if (conn == null) {
+                        result = "openDevice devolvió null"
+                    } else {
+                        val fd = try {
+                            conn.fileDescriptor
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        if (fd < 0) {
+                            result = "fileDescriptor inválido"
+                        } else {
+                            val rc = UsbDirectBackend(context).callUsbReset(fd)
+                            result = if (rc == 0) {
+                                "USBDEVFS_RESET ok (re-enumeración en curso)"
+                            } else {
+                                "USBDEVFS_RESET rc=$rc"
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    result = "excepción: ${t.javaClass.simpleName}: ${t.message}"
+                } finally {
+                    try {
+                        conn?.close()
+                    } catch (_: Throwable) {
+                    }
+                    usbTransitionActive = false
                 }
             }
+            return result
         }
 
         /**
@@ -530,9 +573,22 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                                 "se dispara tras este punto)"
                         )
                     }
-                    lastUsbCloseReport =
-                        "urbsEnVuelo=$urbsInFlight ${report.toString().trim()}".trim()
-                    Log.i(TAG, "USB close: $lastUsbCloseReport")
+                    // Sólo sobrescribir el informe REAL del último cierre cuando
+                    // hubo cierre de verdad (markClosed) o interfaces reclamadas:
+                    // una limpieza rápida tras un fallo de openLocked() (sin
+                    // handle ni ifaces) no debe pisar el último informe con un
+                    // "urbsEnVuelo=?" espurio.
+                    if (markClosed || ifaces.isNotEmpty()) {
+                        lastUsbCloseReport =
+                            "urbsEnVuelo=$urbsInFlight ${report.toString().trim()}".trim()
+                        Log.i(TAG, "USB close: $lastUsbCloseReport")
+                    } else {
+                        Log.i(
+                            TAG,
+                            "USB: limpieza rápida sin cierre real " +
+                                "(markClosed=$markClosed ifaces=0); lastUsbCloseReport intacto"
+                        )
+                    }
                 } finally {
                     usbTransitionActive = false
                 }
@@ -590,8 +646,16 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             connection = conn
             val blob = fetchConfigDescriptor(conn, dev)
             if (blob == null || blob.isEmpty()) {
+                // Detalle REAL del fallo (códigos EP0 por intento + estado de
+                // rawDescriptors): justo tras un release/USBDEVFS_RESET el EP0
+                // puede estar mudo y «GET_DESCRIPTOR(config) falló» a secas no
+                // dice por qué fallaron EP0 ni el fallback TLV.
+                val why = lastConfigDescFailure.takeIf { it.isNotBlank() && it != "—" }
                 releaseConnectionResources()
-                return failOpen("GET_DESCRIPTOR(config) falló")
+                return failOpen(
+                    if (why != null) "GET_DESCRIPTOR(config) falló — $why"
+                    else "GET_DESCRIPTOR(config) falló (blob vacío)"
+                )
             }
             descBlob = blob
             if (!claimAudioInterfaces(conn, dev)) {
@@ -1094,10 +1158,14 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             }
         }
         if (blob != null) {
-            sb.append("config descriptor (").append(blob.size).append(" bytes) hex:\n")
+            sb.append("config descriptor (").append(blob.size).append(" bytes, origen=")
+                .append(lastConfigDescSource).append(") hex:\n")
             sb.append(hexDump(blob))
         } else {
-            sb.append("config descriptor: (no se pudo leer)\n")
+            val why = lastConfigDescFailure.takeIf { it.isNotBlank() && it != "—" }
+            sb.append("config descriptor: (no se pudo leer")
+                .append(if (why != null) " — $why" else "")
+                .append(")\n")
         }
         return sb.toString()
     }
@@ -1192,45 +1260,181 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     }
 
     /**
-     * Lee el blob completo del descriptor de configuración. Usa el valor de
-     * configuración REAL (dev.getConfiguration(0).id, normalmente 1); si el
-     * dispositivo no responde (algunos DAC son laxos y sólo contestan al índice
-     * 0), reintenta con índice 0. GET_DESCRIPTOR no requiere claimInterface.
+     * Lee el blob completo del descriptor de configuración. Orden de consulta:
+     * índice 0 PRIMERO (USB 2.0: los índices de configuración son 0-BASED y
+     * muchos DAC —p. ej. FreeDSP— sólo contestan al índice 0) y después el
+     * valor real (dev.getConfiguration(0).id), deduplicado. Cada intento
+     * revienta hasta 3 veces con pausa ~100 ms y log del código exacto
+     * (r/r2 + wValue): tras un USBDEVFS_RESET el EP0 puede estar mudo unos
+     * cientos de ms. Fallback obligatorio: si EP0 no contesta, se recorre el
+     * blob TLV de [UsbDeviceConnection.getRawDescriptors] hasta el bloque
+     * DT_CONFIG (type 0x02). GET_DESCRIPTOR no requiere claimInterface.
      */
     private fun fetchConfigDescriptor(conn: UsbDeviceConnection, dev: UsbDevice): ByteArray? {
+        lastConfigDescSource = "—"
+        lastConfigDescFailure = "—"
         return try {
             val configValue = try {
                 if (dev.configurationCount > 0) dev.getConfiguration(0)?.id ?: 1 else 1
             } catch (_: Throwable) {
                 1
             }
-            for (idx in intArrayOf(configValue, 0)) {
-                val blob = readConfigWith(conn, (0x02 shl 8) or (idx and 0xFF))
-                if (blob != null) return blob
+            // 0 primero (estándar USB 2.0, 0-based), luego configValue; el
+            // LinkedHashSet deduplica cuando configValue == 0.
+            val ep0Attempts = ArrayList<String>()
+            for (idx in LinkedHashSet<Int>().apply { add(0); add(configValue) }) {
+                val wValue = (0x02 shl 8) or (idx and 0xFF)
+                val blob = readConfigWith(conn, wValue)
+                if (blob != null) {
+                    lastConfigDescSource = "EP0(idx=$idx)"
+                    return blob
+                }
+                ep0Attempts.add("idx=$idx $lastConfigCodes")
             }
+            // Fallback obligatorio: TLV de rawDescriptors (independiente de EP0).
+            val rawBlob = readConfigFromRawDescriptors(conn)
+            if (rawBlob != null) {
+                lastConfigDescSource = "rawDescriptors"
+                Log.i(
+                    TAG,
+                    "fetchConfigDescriptor: EP0 no contestó (${ep0Attempts.joinToString("; ")}); " +
+                        "blob vía rawDescriptors (${rawBlob.size} bytes)"
+                )
+                return rawBlob
+            }
+            lastConfigDescSource = "falló (EP0+rawDescriptors)"
+            lastConfigDescFailure =
+                "EP0: ${ep0Attempts.joinToString("; ")}; rawDescriptors: $lastRawDescFailure"
+            Log.w(TAG, "fetchConfigDescriptor: sin descriptor — $lastConfigDescFailure")
             null
         } catch (t: Throwable) {
             Log.w(TAG, "fetchConfigDescriptor", t)
+            lastConfigDescSource = "falló (excepción)"
+            lastConfigDescFailure = "excepción: ${t.javaClass.simpleName}: ${t.message}"
             null
         }
     }
 
-    /** GET_DESCRIPTOR(CONFIGURATION, wValue): cabecera 9B -> wTotalLength -> blob. */
+    /**
+     * GET_DESCRIPTOR(CONFIGURATION, wValue): cabecera 9B -> wTotalLength ->
+     * blob. Reintentos cortos (hasta [CONFIG_DESC_ATTEMPTS], pausa
+     * [CONFIG_DESC_RETRY_PAUSE_MS]) si algún controlTransfer devuelve < 0:
+     * cada intento fallido se registra con Log.w usando el código exacto
+     * (r/r2) y el wValue, porque tras un USBDEVFS_RESET el EP0 puede tardar
+     * unos ms en contestar (FreeDSP 35d8:1496). [lastConfigCodes] conserva
+     * los códigos del último intento para la telemetría de open().
+     */
     private fun readConfigWith(conn: UsbDeviceConnection, wValue: Int): ByteArray? {
-        val header = ByteArray(9)
-        val r = conn.controlTransfer(
-            0x80, /* USB_DIR_IN | USB_TYPE_STANDARD */
-            0x06, /* USB_REQ_GET_DESCRIPTOR */
-            wValue, /* DT_CONFIG<<8 | configIndex */
-            0, header, header.size, 1000
-        )
-        if (r < 9) return null
-        val totalLen = ((header[3].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
-        if (totalLen <= 9 || totalLen > 4096) return null
-        val blob = ByteArray(totalLen)
-        val r2 = conn.controlTransfer(0x80, 0x06, wValue, 0, blob, blob.size, 1000)
-        if (r2 <= 0) return null
-        return if (r2 < totalLen) blob.copyOf(r2) else blob
+        val wValueHex = String.format("0x%04x", wValue)
+        var lastR = 0
+        var lastR2 = 0
+        repeat(CONFIG_DESC_ATTEMPTS) { attempt ->
+            val header = ByteArray(9)
+            val r = conn.controlTransfer(
+                0x80, /* USB_DIR_IN | USB_TYPE_STANDARD */
+                0x06, /* USB_REQ_GET_DESCRIPTOR */
+                wValue, /* DT_CONFIG<<8 | configIndex */
+                0, header, header.size, 1000
+            )
+            lastR = r
+            if (r >= 9) {
+                val totalLen = ((header[3].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
+                if (totalLen > 9 && totalLen <= 4096) {
+                    val blob = ByteArray(totalLen)
+                    val r2 = conn.controlTransfer(0x80, 0x06, wValue, 0, blob, blob.size, 1000)
+                    lastR2 = r2
+                    if (r2 > 0) {
+                        lastConfigCodes = "r=$r r2=$r2"
+                        return if (r2 < totalLen) blob.copyOf(r2) else blob
+                    }
+                    Log.w(
+                        TAG,
+                        "readConfigWith: cuerpo corto wValue=$wValueHex intento=${attempt + 1} " +
+                            "r=$r r2=$r2 (totalLen=$totalLen)"
+                    )
+                } else {
+                    Log.w(
+                        TAG,
+                        "readConfigWith: wTotalLength=$totalLen inválido wValue=$wValueHex " +
+                            "intento=${attempt + 1} r=$r"
+                    )
+                }
+            } else {
+                Log.w(
+                    TAG,
+                    "readConfigWith: cabecera falló wValue=$wValueHex intento=${attempt + 1} r=$r"
+                )
+            }
+            if (attempt < CONFIG_DESC_ATTEMPTS - 1) {
+                try {
+                    Thread.sleep(CONFIG_DESC_RETRY_PAUSE_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+        }
+        lastConfigCodes = "r=$lastR r2=$lastR2 (${CONFIG_DESC_ATTEMPTS} intentos)"
+        Log.w(TAG, "readConfigWith: intentos agotados wValue=$wValueHex último r=$lastR r2=$lastR2")
+        return null
+    }
+
+    /**
+     * Fallback obligatorio cuando EP0 no contesta (típico justo tras un
+     * USBDEVFS_RESET): recorre los bloques TLV del blob crudo
+     * ([UsbDeviceConnection.getRawDescriptors]) — `len = raw[off] & 0xFF`,
+     * `type = raw[off+1] & 0xFF` — hasta el descriptor de configuración
+     * (type 0x02, DT_CONFIG) y devuelve `wTotalLength` bytes desde su inicio
+     * (validando 9 < totalLen <= 4096 y que el bloque quepa en el blob).
+     * [lastRawDescFailure] conserva el motivo si este origen no sirve.
+     */
+    private fun readConfigFromRawDescriptors(conn: UsbDeviceConnection): ByteArray? {
+        val raw = try {
+            conn.rawDescriptors
+        } catch (t: Throwable) {
+            lastRawDescFailure = "excepción: ${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, "rawDescriptors lanzó excepción", t)
+            return null
+        }
+        if (raw == null) {
+            lastRawDescFailure = "rawDescriptors null"
+            return null
+        }
+        if (raw.isEmpty()) {
+            lastRawDescFailure = "rawDescriptors vacío"
+            return null
+        }
+        var off = 0
+        while (off + 1 < raw.size) {
+            val len = raw[off].toInt() and 0xFF
+            val type = raw[off + 1].toInt() and 0xFF
+            if (len < 2) {
+                lastRawDescFailure = "TLV corrupto (len=$len en off=$off)"
+                Log.w(TAG, "readConfigFromRawDescriptors: ${lastRawDescFailure}")
+                return null
+            }
+            if (type == 0x02) { // DT_CONFIG
+                if (off + 9 > raw.size) {
+                    lastRawDescFailure = "bloque DT_CONFIG truncado (off=$off, size=${raw.size})"
+                    Log.w(TAG, "readConfigFromRawDescriptors: ${lastRawDescFailure}")
+                    return null
+                }
+                val totalLen = (raw[off + 2].toInt() and 0xFF) or
+                    ((raw[off + 3].toInt() and 0xFF) shl 8)
+                if (totalLen <= 9 || totalLen > 4096 || off + totalLen > raw.size) {
+                    lastRawDescFailure =
+                        "wTotalLength=$totalLen inválido o truncado (off=$off, size=${raw.size})"
+                    Log.w(TAG, "readConfigFromRawDescriptors: ${lastRawDescFailure}")
+                    return null
+                }
+                lastRawDescFailure = "—"
+                return raw.copyOfRange(off, off + totalLen)
+            }
+            off += len
+        }
+        lastRawDescFailure = "sin bloque DT_CONFIG (size=${raw.size})"
+        Log.w(TAG, "readConfigFromRawDescriptors: ${lastRawDescFailure}")
+        return null
     }
 
     private fun deviceName(dev: UsbDevice): String {

@@ -14,11 +14,11 @@ android {
         applicationId = "com.amlouwu7.toff"
         minSdk = 26
         targetSdk = 34
-        // 144 > 143 (preview anterior) para poder instalar encima sin
+        // 145 > 144 (preview anterior) para poder instalar encima sin
         // INSTALL_FAILED_VERSION_DOWNGRADE. Con la firma persistente de CI
         // (ANDROID_KEYSTORE_* en build-apk-private.yml) el "dirty update"
         // ya no exige desinstalar.
-        versionCode = 144
+        versionCode = 145
         versionName = "1.1-preview"
         ndk {
             // Solo arm64: el motor usa atomics de 64 bits (atomic_long) que en

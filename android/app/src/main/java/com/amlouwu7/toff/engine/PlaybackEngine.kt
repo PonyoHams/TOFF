@@ -2323,10 +2323,18 @@ class PlaybackEngine(private val context: Context) {
      *     UsbDirectBackend era dueño del DAC, snd-usb-audio estaba desacoplado
      *     y el DAC NO figuraba en AudioManager.getDevices: cualquier salida
      *     USB que aparezca ahora es una enumeración nueva, no obsoleta.
-     *  1b. Fallback ACOTADO de USBDEVFS_RESET (1 vez por release): si el DAC
-     *     sigue en UsbManager pero NO se re-enumeró en AudioService, se resetea
-     *     el dispositivo (re-enumeración equivalente a desconexión física) y
-     *     se vuelve a esperar. Sin bucles de desconexión.
+     *     CON [BP] ON ESTA FASE NO ESPERA la re-enumeración: la ruta
+     *     UsbDirectBackend reclama el DAC DIRECTO por UsbManager (no depende
+     *     de AudioService/AudioFlinger) y los 1800 ms sólo retardarían el
+     *     arranque; se deja como mucho un asentamiento mínimo (~200 ms desde
+     *     lastReleaseElapsedMs, o hasta ~400 ms si usbTransitionActive sigue
+     *     true).
+     *  1b. Fallback ACOTADO de USBDEVFS_RESET (1 vez por release, SÓLO [BP]
+     *     OFF): si el DAC sigue en UsbManager pero NO se re-enumeró en
+     *     AudioService, se resetea el dispositivo (re-enumeración equivalente
+     *     a desconexión física) y se vuelve a esperar. Sin bucles de
+     *     desconexión. JAMÁS con [BP] ON: desconectaría por USB el DAC que el
+     *     usuario acaba de encender en bit-perfect.
      *  2. Margen de asentamiento (standby) del HAL MediaTek, sólo con [BP] OFF
      *     y cuando aún no se ha corrido el reset de este release: un toque del
      *     sistema/UI puede disparar createAudioPatch en flags 4 (T_FAST) ~120 ms
@@ -2376,22 +2384,58 @@ class PlaybackEngine(private val context: Context) {
         }
 
         // --- Fase 1: re-enumeración del DAC por AudioService ---
+        // Con [BP] ON la ruta UsbDirectBackend reclama el DAC DIRECTO
+        // (UsbManager + claimInterface + EP0 propios) y NO depende de
+        // AudioService/AudioFlinger: esperar los 1800 ms de re-enumeración
+        // sólo retardaría el arranque (el usuario está encendiendo [BP] ON).
+        // Se sustituye por un asentamiento mínimo (fase "bpSettle").
         var usbSeen: AudioDeviceInfo? = null
-        while (stillValid()) {
-            usbSeen = UsbAudioDevices.findUsbOutput(context)
-            if (usbSeen != null) break
-            if (SystemClock.elapsedRealtime() - releasedAt >= enumTimeoutMs) break
-            sleepQuiet(50)
+        if (bitPerfectEnabled) {
+            var bpWaitedMs = 0L
+            if (UsbDirectBackend.usbTransitionActive) {
+                // Otra transición USB en curso (close/open de otra instancia
+                // del backend): no solapar el claim del DAC; esperar a que
+                // termine con tope corto (~400 ms) y seguir.
+                val bpTransitionCapMs = 400L
+                val transitionStart = SystemClock.elapsedRealtime()
+                while (stillValid() && UsbDirectBackend.usbTransitionActive &&
+                    SystemClock.elapsedRealtime() - transitionStart < bpTransitionCapMs
+                ) {
+                    sleepQuiet(25)
+                }
+                bpWaitedMs = SystemClock.elapsedRealtime() - startedAt
+            } else {
+                // Release USB recién terminado: asentamiento mínimo (~200 ms
+                // desde lastReleaseElapsedMs) para que snd-usb-audio termine
+                // el bind antes de que open() re-claim el DAC en bit-perfect.
+                val bpReleaseSettleMs = 200L
+                val sinceRelease = SystemClock.elapsedRealtime() - releasedAt
+                if (sinceRelease in 0 until bpReleaseSettleMs) {
+                    sleepQuiet(bpReleaseSettleMs - sinceRelease)
+                    bpWaitedMs = SystemClock.elapsedRealtime() - startedAt
+                }
+            }
+            logPhase("bpSettle", "asentamiento=${bpWaitedMs} ms (sin espera de AudioService)")
+        } else {
+            while (stillValid()) {
+                usbSeen = UsbAudioDevices.findUsbOutput(context)
+                if (usbSeen != null) break
+                if (SystemClock.elapsedRealtime() - releasedAt >= enumTimeoutMs) break
+                sleepQuiet(50)
+            }
+            logPhase("waitEnum", "re-enumerado=${usbSeen != null}")
         }
-        logPhase("waitEnum", "re-enumerado=${usbSeen != null}")
 
-        // --- Fase 1b: fallback ACOTADO de USBDEVFS_RESET (1 vez por release) ---
+        // --- Fase 1b: fallback ACOTADO de USBDEVFS_RESET (1 vez por release,
+        //     SÓLO con [BP] OFF) ---
         // El DAC sigue presente en UsbManager pero AudioService no lo volvió a
         // listar tras el re-acople de snd-usb-audio: sin esto, AudioTrack
         // abriría en la salida del sistema (silencio aparente en el DAC). Se
         // limita a UNA vez por release (lastUsbResetForRelease) para no causar
-        // bucles de desconexiones.
-        if (usbSeen == null && stillValid()) {
+        // bucles de desconexiones. JAMÁS con [BP] ON: la ruta UsbDirectBackend
+        // reclama el DAC por UsbManager (no depende de AudioService) y un reset
+        // aquí desconectaría el DAC que el usuario acaba de encender.
+        if (!bitPerfectEnabled && usbSeen == null && stillValid()) {
             val dev = UsbDirectBackend.findAudioDevice(usbMgr)
             if (dev != null && lastUsbResetForRelease < releasedAt) {
                 lastUsbResetForRelease = releasedAt
@@ -2504,7 +2548,9 @@ class PlaybackEngine(private val context: Context) {
                 "USB: DAC re-enumerado por AudioService " +
                     "(id=${usbSeen.id} type=${usbSeen.type} product=${usbSeen.productName})"
             )
-        } else if (stillValid()) {
+        } else if (!bitPerfectEnabled && stillValid()) {
+            // Sólo con [BP] OFF: con [BP] ON la ruta UsbDirectBackend reclama
+            // el DAC por UsbManager y no necesita re-enumeración de AudioService.
             Log.w(
                 TAG,
                 "USB: timeout ${enumTimeoutMs}ms esperando re-enumeración del DAC; AudioTrack " +
