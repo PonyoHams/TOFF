@@ -292,12 +292,16 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             synchronized(usbTransitionLock) {
                 usbTransitionActive = true
                 try {
-                    conn = mgr.openDevice(dev)
-                    if (conn == null) {
+                    // val local inmutable: `conn` es un var capturado por el
+                    // closure de synchronized(usbTransitionLock) y Kotlin no
+                    // permite smart cast sobre él (error de compilación).
+                    val opened = mgr.openDevice(dev)
+                    conn = opened
+                    if (opened == null) {
                         result = "openDevice devolvió null"
                     } else {
                         val fd = try {
-                            conn.fileDescriptor
+                            opened.fileDescriptor
                         } catch (_: Throwable) {
                             -1
                         }
